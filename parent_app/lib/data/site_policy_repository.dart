@@ -4,12 +4,19 @@ import 'db.dart';
 
 /// Categories every child device always blocks. Permanent by design — there is
 /// no way to turn one off, not even for the site admin.
+///
+/// Must match `WebFilter.PROTECTIVE_CATEGORIES` in the child app, or this
+/// screen reports a category as allowed while the device blocks it, or worse
+/// the other way round.
 const Set<String> kDefaultBlockedCategories = {
   'adult',
   'gambling',
   'drugs',
   'weapons',
   'violence',
+  'malware',
+  'phishing',
+  'social',
 };
 
 /// The site admin's global browser / safe-browsing policy (`appConfig/webPolicy`).
@@ -73,6 +80,32 @@ class SitePolicyRepository {
     return _contentDoc.set(
       {
         'categories': {category: keywords},
+        'updatedAt': FieldValue.serverTimestamp(),
+      },
+      SetOptions(merge: true),
+    );
+  }
+
+  /// Domains the admin vouches for. Content and keyword matching is skipped on
+  /// these, so a reference or scripture site that discusses what the filter
+  /// looks for isn't blocked for saying the word. Category blocklists still
+  /// apply, so this cannot open a known bad site.
+  Stream<List<String>> watchAllowedDomains() =>
+      _contentDoc.snapshots().map((d) => _readDomains(d.data()));
+
+  Future<List<String>> loadAllowedDomains() async =>
+      _readDomains((await _contentDoc.get()).data());
+
+  static List<String> _readDomains(Map<String, dynamic>? m) {
+    final raw = m?['allowedDomains'];
+    if (raw is! List) return const [];
+    return raw.map((e) => '$e').toList()..sort();
+  }
+
+  Future<void> setAllowedDomains(List<String> domains) {
+    return _contentDoc.set(
+      {
+        'allowedDomains': domains,
         'updatedAt': FieldValue.serverTimestamp(),
       },
       SetOptions(merge: true),

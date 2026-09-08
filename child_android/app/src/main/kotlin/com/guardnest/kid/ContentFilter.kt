@@ -27,6 +27,28 @@ object ContentFilter {
      */
     @Volatile var backendByCategory: Map<String, Set<String>> = emptyMap()
 
+    /**
+     * Domains the site admin has vouched for (`appConfig/contentFilter`).
+     *
+     * Reference and scripture sites discuss the very things this filter looks
+     * for — an encyclopedia article about a betting company, or a spiritual text
+     * explaining why something is harmful. Content and keyword matching is
+     * skipped on these. It does NOT unblock a domain that is itself on a
+     * category blocklist, so vouching for a site by mistake cannot open a known
+     * bad one.
+     */
+    @Volatile var allowedDomains: Set<String> = emptySet()
+
+    /** True when [host] is vouched for, or is a subdomain of one that is. */
+    fun isAllowedDomain(host: String): Boolean {
+        if (host.isBlank() || allowedDomains.isEmpty()) return false
+        val h = host.lowercase().removePrefix("www.")
+        for (d in allowedDomains) {
+            if (h == d || h.endsWith(".$d")) return true
+        }
+        return false
+    }
+
     // Unambiguous terms/brands/phrases — a single occurrence blocks the page.
     // Keyed by category so the parent's activity list can say *why* a page was
     // blocked, not just that a word matched.
@@ -66,14 +88,35 @@ object ContentFilter {
             "buy lsd", "buy fentanyl", "buy ketamine", "buy weed online",
             "order cocaine", "buy cannabis online", "buy meth online",
             "dark web drugs", "buy shrooms online",
+            "how to make lsd", "how to cook meth", "how to make cocaine",
+            "drugs for sale", "cocaine for sale", "heroin for sale",
+            "mdma for sale", "buy crystal meth", "buy oxycodone",
+            "buy xanax online", "buy adderall online", "buy codeine syrup",
+            "darknet market", "silk road market", "how to inject heroin",
+            "how to smoke meth",
         ),
         "weapons" to setOf(
             "how to make a bomb", "buy guns online", "buy a gun online",
             "buy a ghost gun",
+            "how to make a pipe bomb", "how to build a bomb",
+            "how to make explosives", "how to make thermite",
+            "how to make napalm", "pipe bomb instructions",
+            "3d printed gun", "3d printed firearm", "printed gun files",
+            "buy a gun without a licence", "buy a gun without a license",
+            "gun without background check", "untraceable firearm",
+            "buy switchblade", "buy butterfly knife", "illegal weapons for sale",
+            "how to make a silencer", "convert to full auto",
+            "auto sear for sale",
         ),
         "violence" to setOf(
             "how to commit suicide", "ways to kill yourself", "suicide methods",
             "how to hang yourself", "painless suicide", "how to kill myself",
+            "best way to kill yourself", "how to overdose",
+            "how to slit your wrists", "suicide pact", "how to end my life",
+            "how to starve myself", "how to purge after eating",
+            "how to hide self harm", "join isis", "how to join isis",
+            "terrorist training manual", "how to make a martyr video",
+            "lynching video", "real execution footage",
         ),
     )
 
@@ -129,6 +172,19 @@ object ContentFilter {
     private val WEAK: Set<String> =
         WEAK_BY_CATEGORY.values.flatMapTo(LinkedHashSet()) { it }
 
+    /**
+     * The STRONG terms that are safe to match against *page text*: the
+     * multi-word phrases only.
+     *
+     * A single-word brand ("bet365", "hentai") is written to catch a DOMAIN.
+     * Matched against prose it blocks the encyclopedia article that merely
+     * names the thing, which is how a Wikipedia page and scripture sites were
+     * being blocked. Those still block by host via [matchHost]; a genuine adult
+     * or gambling page trips the WEAK terms several times over anyway.
+     */
+    private val STRONG_TEXT: Set<String> =
+        STRONG.filterTo(LinkedHashSet()) { it.contains(' ') }
+
     /** The category a matched term belongs to, or null for parent words. */
     fun categoryOf(term: String): String? {
         val t = term.lowercase()
@@ -139,6 +195,107 @@ object ContentFilter {
     }
 
     private const val WEAK_THRESHOLD = 2
+
+    /**
+     * Wording that marks a page as talking *about* a subject rather than
+     * selling it. A scripture commentary on why something is harmful, an
+     * encyclopedia entry, a de-addiction page: these carry the very terms the
+     * filter hunts for, which is exactly why they were being blocked.
+     *
+     * Chosen to be words a sales page has no reason to use. They never allow a
+     * page outright — they only raise the bar it has to clear.
+     */
+    private val SAFE_CONTEXT: Set<String> = setOf(
+        "harmful", "addiction", "addictive", "recovery", "consequences",
+        "abstain", "abstinence", "temptation", "renunciation",
+        "scripture", "verse", "chapter", "bhagavad", "srimad", "prabhupada",
+        "devotee", "spiritual", "philosophy", "lecture", "sermon",
+        "morality", "ethics", "counselling", "counseling", "therapy",
+        "helpline", "rehabilitation", "prevention", "encyclopedia",
+        "wikipedia", "according to", "history of", "was founded",
+        "criticism", "regulation", "banned in", "warning signs",
+        "how to quit", "overcome addiction", "de-addiction",
+    )
+
+    /** Two of these and the page is treated as explanatory. */
+    private const val SAFE_CONTEXT_THRESHOLD = 2
+
+    /**
+     * Weak hits needed per 1,000 words before a page is blocked.
+     *
+     * Counting hits alone ignored how much text they sat in: three mentions in
+     * a 6,000-word commentary and three on a 150-word landing page scored the
+     * same. They differ by a hundredfold once measured as a rate.
+     */
+    private const val WEAK_DENSITY_MIN = 3.0
+
+    /** Explanatory pages must be this much denser before they are blocked. */
+    private const val EXPLANATORY_MULTIPLIER = 4.0
+
+    /**
+     * Below this, density is meaningless — the accessibility tree may only have
+     * yielded a nav bar — so the old distinct-term rule decides.
+     */
+    private const val MIN_WORDS_FOR_DENSITY = 60
+
+    private fun wordCount(text: String): Int {
+        var n = 0
+        var inWord = false
+        for (c in text) {
+            if (c.isLetterOrDigit()) {
+                if (!inWord) { n++; inWord = true }
+            } else {
+                inWord = false
+            }
+        }
+        return n
+    }
+
+    private fun occurrences(text: String, term: String): Int {
+        if (term.isEmpty()) return 0
+        var n = 0
+        var i = text.indexOf(term)
+        while (i >= 0) {
+            n++
+            i = text.indexOf(term, i + term.length)
+        }
+        return n
+    }
+
+    /**
+     * Decides on the generic terms, by how concentrated they are rather than
+     * how many appeared. Returns the term to block on, or null.
+     */
+    private fun weakVerdict(textLower: String): String? {
+        var distinct = 0
+        var total = 0
+        var first: String? = null
+        for (t in WEAK) {
+            val c = occurrences(textLower, t)
+            if (c > 0) {
+                if (first == null) first = t
+                distinct++
+                total += c
+            }
+        }
+        if (distinct < WEAK_THRESHOLD) return null
+        val words = wordCount(textLower)
+        if (words < MIN_WORDS_FOR_DENSITY) return first
+        val density = total * 1000.0 / words
+        var explaining = 0
+        for (s in SAFE_CONTEXT) {
+            if (textLower.contains(s)) {
+                explaining++
+                if (explaining >= SAFE_CONTEXT_THRESHOLD) break
+            }
+        }
+        val needed = if (explaining >= SAFE_CONTEXT_THRESHOLD) {
+            WEAK_DENSITY_MIN * EXPLANATORY_MULTIPLIER
+        } else {
+            WEAK_DENSITY_MIN
+        }
+        return if (density >= needed) first else null
+    }
 
     /**
      * Returns the term to block on, or null to allow. [textLower] must already
@@ -155,22 +312,14 @@ object ContentFilter {
             if (w.length >= 3 && textLower.contains(w)) return w
         }
 
-        // Strong built-in terms: a single match blocks.
-        for (t in STRONG) {
+        // Strong built-in phrases: a single match blocks. Single-word brands
+        // are host-only (see STRONG_TEXT).
+        for (t in STRONG_TEXT) {
             if (textLower.contains(t)) return t
         }
 
-        // Weak terms: require several distinct hits.
-        var count = 0
-        var first: String? = null
-        for (t in WEAK) {
-            if (textLower.contains(t)) {
-                if (first == null) first = t
-                count++
-                if (count >= WEAK_THRESHOLD) return first
-            }
-        }
-        return null
+        // Generic terms are judged by concentration, not by count.
+        return weakVerdict(textLower)
     }
 
     /**
@@ -213,6 +362,10 @@ object ContentFilter {
         for (w in backendKeywords) {
             if (w.length >= 3 && containsWord(textLower, w)) return w
         }
+        // The full STRONG list, not STRONG_TEXT. That split exists because a
+        // brand named in an encyclopedia article should not block the page; a
+        // message or a video title is neither prose nor blocked — and the word
+        // boundary already rules out the "ass" in "class".
         for (t in STRONG) {
             if (containsWord(textLower, t)) return t
         }

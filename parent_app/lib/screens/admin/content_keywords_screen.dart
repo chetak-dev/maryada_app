@@ -5,6 +5,7 @@ import '../../data/site_policy_repository.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/dialog_buttons.dart';
 import '../../widgets/feedback.dart';
+import '../../widgets/typed_danger_dialog.dart';
 
 /// Site-admin view of every word that blocks a page, grouped by category: the
 /// lists built into the child app plus the words admins added. The added words
@@ -23,6 +24,10 @@ class ContentKeywordsScreen extends StatefulWidget {
     _KwCategory('weapons', 'Weapons', Icons.gpp_bad_rounded, Color(0xFF64748B)),
     _KwCategory('violence', 'Violence & self-harm', Icons.warning_amber_rounded,
         Color(0xFFDC2626)),
+    // No built-in words: the social blocklist is a feed of domains, so this is
+    // purely somewhere for admins to file their own.
+    _KwCategory('social', 'Social media', Icons.groups_rounded,
+        Color(0xFF3B82F6)),
   ];
 
   @override
@@ -217,27 +222,49 @@ class _CategoryPageState extends State<_CategoryPage> {
         ...?kBuiltinWeakKeywords[widget.category.id],
       };
 
+  /// Accepts one word or a comma-separated list, so a batch can be pasted in
+  /// rather than typed one at a time.
   Future<void> _add(List<String> all) async {
-    final word = _controller.text.trim().toLowerCase();
     final messenger = ScaffoldMessenger.of(context);
-    if (word.length < 3) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text('Use at least 3 characters.')),
-      );
-      return;
+    final typed = _controller.text
+        .split(',')
+        .map((w) => w.trim().toLowerCase())
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (typed.isEmpty) return;
+
+    final existing = _existing(all);
+    final tooShort = <String>[];
+    final already = <String>[];
+    final fresh = <String>[];
+    for (final word in typed) {
+      if (word.length < 3) {
+        tooShort.add(word);
+      } else if (existing.contains(word) || fresh.contains(word)) {
+        already.add(word);
+      } else {
+        fresh.add(word);
+      }
     }
-    if (_existing(all).contains(word)) {
-      _controller.clear();
-      messenger.showSnackBar(
-        SnackBar(content: Text('"$word" already blocks in this category.')),
-      );
+    if (fresh.isEmpty) {
+      messenger.showSnackBar(SnackBar(
+        content: Text(tooShort.isNotEmpty
+            ? 'Use at least 3 characters.'
+            : 'Already blocking in this category.'),
+      ));
       return;
     }
     setState(() => _saving = true);
     try {
       await SitePolicyRepository.instance
-          .setCategoryKeywords(widget.category.id, [word, ...all]);
+          .setCategoryKeywords(widget.category.id, [...fresh, ...all]);
       _controller.clear();
+      final skipped = tooShort.length + already.length;
+      messenger.showSnackBar(SnackBar(
+        content: Text(skipped == 0
+            ? 'Added ${fresh.length} keyword${fresh.length == 1 ? '' : 's'}.'
+            : 'Added ${fresh.length}, skipped $skipped.'),
+      ));
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(
@@ -248,24 +275,20 @@ class _CategoryPageState extends State<_CategoryPage> {
     }
   }
 
-  /// Removing a keyword unblocks it on every child device, so it is confirmed.
+  /// Removing a keyword unblocks it on every child device, so the admin has to
+  /// type it out rather than tap a cross by accident.
   Future<void> _remove(String word, List<String> all) async {
     final messenger = ScaffoldMessenger.of(context);
     final go = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Remove keyword?'),
-        content: Text(
-          '"$word" will stop blocking pages on every child device.',
-        ),
-        actions: [
-          DialogCancelButton(onPressed: () => Navigator.pop(ctx)),
-          DialogConfirmButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            label: 'Remove',
-            color: AppColors.danger,
-          ),
-        ],
+      builder: (ctx) => TypedDangerDialog(
+        title: 'Remove keyword?',
+        warning:
+            '"$word" will stop blocking pages on every child device, in every '
+            'family.',
+        prompt: 'Type the keyword to confirm:',
+        expected: word,
+        actionLabel: 'Remove',
       ),
     );
     if (go != true) return;
@@ -356,7 +379,7 @@ class _CategoryPageState extends State<_CategoryPage> {
                       controller: _controller,
                       onSubmitted: (_) => _add(all),
                       decoration: const InputDecoration(
-                        hintText: 'Add a keyword',
+                        hintText: 'Add keywords, comma separated',
                         prefixIcon: Icon(Icons.text_fields_rounded),
                       ),
                     ),

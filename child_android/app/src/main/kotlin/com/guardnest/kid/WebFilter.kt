@@ -156,7 +156,10 @@ object WebFilter {
     /** Categories that are always blocked — not even the site admin can turn
      *  them off. Anything read from a policy/rule doc is unioned with these. */
     val PROTECTIVE_CATEGORIES: Set<String> =
-        setOf("adult", "gambling", "drugs", "weapons", "violence")
+        setOf(
+            "adult", "gambling", "drugs", "weapons", "violence",
+            "malware", "phishing", "social",
+        )
 
     /** Curated per-category seed domains — blocked instantly and offline, before
      *  the live category feeds download. Shared with [WebFilterVpnService]. */
