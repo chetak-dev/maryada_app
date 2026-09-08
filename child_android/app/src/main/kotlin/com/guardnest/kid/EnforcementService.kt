@@ -243,6 +243,14 @@ class EnforcementService : Service() {
                         WebHistoryStore.clearAll()
                         YoutubeStore.clearAll()
                         AppCallStore.clearAll()
+                        // Calls and SMS are read fresh from the phone, not from
+                        // a local buffer, so there is nothing to drop - but the
+                        // unchanged-content guard still held the last digest.
+                        // With the cloud copy deleted and the phone's own log
+                        // unchanged, the two matched and the device never wrote
+                        // again, leaving the feed permanently empty.
+                        lastCallDigest = 0
+                        lastSmsDigest = 0
                         android.util.Log.i(
                             "Maryada", "history wipe honoured ($clearedAt)")
                     }
