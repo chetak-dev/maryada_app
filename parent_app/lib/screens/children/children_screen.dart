@@ -14,19 +14,27 @@ import '../../theme/tokens.dart';
 import '../../widgets/access_scope.dart';
 
 /// Which profiles the grid is showing.
-enum ChildFilter { all, online, offline }
+enum ChildFilter { all, online, offline, updatePending }
 
 extension ChildFilterInfo on ChildFilter {
   String get label => switch (this) {
     ChildFilter.all => 'All',
     ChildFilter.online => 'Protected',
     ChildFilter.offline => 'Needs attention',
+    ChildFilter.updatePending => 'Update pending',
   };
 
-  bool matches(Child c, ChildStatus status) => switch (this) {
+  /// [updatePending] is supplied by the caller because it depends on the
+  /// published version, which the profile itself knows nothing about.
+  bool matches(
+    Child c,
+    ChildStatus status, {
+    bool updatePending = false,
+  }) => switch (this) {
     ChildFilter.all => true,
     ChildFilter.online => c.paired && status == ChildStatus.online,
     ChildFilter.offline => c.paired && status != ChildStatus.online,
+    ChildFilter.updatePending => c.paired && updatePending,
   };
 }
 
@@ -107,7 +115,13 @@ class _ChildrenScreenState extends State<ChildrenScreen> {
   List<({Child child, String familyId})> get _visible {
     final q = _query.trim().toLowerCase();
     final out = _kids.where((k) {
-      if (!_filter.matches(k.child, k.child.effectiveStatus)) return false;
+      if (!_filter.matches(
+        k.child,
+        k.child.effectiveStatus,
+        updatePending: _pending(k.child),
+      )) {
+        return false;
+      }
       if (_tagId != null && !k.child.tagIds.contains(_tagId)) return false;
       if (q.isEmpty) return true;
       return k.child.name.toLowerCase().contains(q);
@@ -122,12 +136,26 @@ class _ChildrenScreenState extends State<ChildrenScreen> {
     return out;
   }
 
+  /// A linked device still on an older build than the published one. Devices
+  /// that have never reported a version are skipped rather than guessed at.
+  bool _pending(Child c) =>
+      widget.latestVersionCode > 0 &&
+      c.devices.any(
+        (d) =>
+            d.appVersionCode > 0 &&
+            d.appVersionCode < widget.latestVersionCode,
+      );
+
   // Both filters count against each other, so "Needs attention" inside a tag
   // reads honestly rather than showing the whole family's total.
   int _countFor(ChildFilter f) => _kids
       .where(
         (k) =>
-            f.matches(k.child, k.child.effectiveStatus) &&
+            f.matches(
+              k.child,
+              k.child.effectiveStatus,
+              updatePending: _pending(k.child),
+            ) &&
             (_tagId == null || k.child.tagIds.contains(_tagId)),
       )
       .length;
@@ -135,7 +163,11 @@ class _ChildrenScreenState extends State<ChildrenScreen> {
   int _countForTag(String? tagId) => _kids
       .where(
         (k) =>
-            _filter.matches(k.child, k.child.effectiveStatus) &&
+            _filter.matches(
+              k.child,
+              k.child.effectiveStatus,
+              updatePending: _pending(k.child),
+            ) &&
             (tagId == null || k.child.tagIds.contains(tagId)),
       )
       .length;
@@ -528,13 +560,13 @@ class _TagFilterButton extends StatelessWidget {
     final on = current != null;
     final accent = current?.color ?? AppColors.textSecondaryOf(context);
     return PopupMenuButton<String>(
-      tooltip: 'Filter by tag',
+      tooltip: 'Filter by section',
       position: PopupMenuPosition.under,
       onSelected: (v) => onSelected(v.isEmpty ? null : v),
       itemBuilder: (_) => [
         PopupMenuItem(
           value: '',
-          child: Text('All tags (${countFor(null)})'),
+          child: Text('All sections (${countFor(null)})'),
         ),
         for (final t in tags)
           PopupMenuItem(
@@ -583,7 +615,7 @@ class _TagFilterButton extends StatelessWidget {
               ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 110),
                 child: Text(
-                  current?.name ?? 'All tags',
+                  current?.name ?? 'All sections',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

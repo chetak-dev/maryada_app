@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import '../../data/app_update_repository.dart';
@@ -215,9 +214,6 @@ class _FamilyPulseState extends State<_FamilyPulse> {
       widget.uid == null
       ? null
       : FamilyRepository.instance.watchMyChildren(widget.uid);
-  late final Stream<String>? _famId = widget.uid == null
-      ? null
-      : FamilyRepository.instance.watchMyFamilyId(widget.uid!);
 
   @override
   Widget build(BuildContext context) {
@@ -228,28 +224,16 @@ class _FamilyPulseState extends State<_FamilyPulse> {
     return StreamBuilder<List<({Child child, String familyId})>>(
       stream: kidsStream,
       builder: (context, snap) {
-        final profiles =
-            (snap.data ?? const <({Child child, String familyId})>[]).length;
-        return StreamBuilder<String>(
-          stream: _famId,
-          builder: (context, famSnap) {
-            final familyId = famSnap.data ?? '';
-            if (familyId.isEmpty) {
-              return _PulseRow(profiles: profiles, devices: 0);
-            }
-            // Live registrations only — a removed device's doc is deleted.
-            return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: Db.instance
-                  .collection('devices')
-                  .where('familyId', isEqualTo: familyId)
-                  .snapshots(),
-              builder: (context, devSnap) => _PulseRow(
-                profiles: profiles,
-                devices: devSnap.data?.size ?? 0,
-              ),
-            );
-          },
-        );
+        final kids =
+            snap.data ?? const <({Child child, String familyId})>[];
+        // Counted off the profiles on screen rather than the family's device
+        // registry: a guardian scoped to one section was being told how many
+        // devices the whole household had. It also drops a listener.
+        var devices = 0;
+        for (final k in kids) {
+          devices += k.child.devices.length;
+        }
+        return _PulseRow(profiles: kids.length, devices: devices);
       },
     );
   }
@@ -586,7 +570,7 @@ class _FamilyChildrenState extends State<_FamilyChildren> {
                     famSnap.connectionState != ConnectionState.waiting;
 
                 // The grant's family is the only one this account belongs to.
-                // Reconcile membership towards it: join it, leave the rest —
+                // Reconcile membership towards it: join it, leave the rest â€”
                 // a stale membership must not keep showing another household.
                 final isMember = families.any((f) => f.id == grantedFamilyId);
                 final strays = grantedFamilyId.isEmpty
@@ -689,7 +673,7 @@ class _FamilyChildrenState extends State<_FamilyChildren> {
 
                 // The strip's Add chip creates a profile; devices are paired
                 // from inside the profile (that's where the device limit is
-                // enforced — profiles themselves are unlimited).
+                // enforced â€” profiles themselves are unlimited).
                 void addProfile() {
                   showNewProfileDialog(context, ownFamilyId!);
                 }
@@ -910,7 +894,7 @@ class _AvatarChip extends StatelessWidget {
     final ok = worst != null
         ? worst.severity == 0
         : status == ChildStatus.online;
-    // No device yet — no status: plain grey ring, no badge.
+    // No device yet â€” no status: plain grey ring, no badge.
     final ringColor = child.paired ? statusColor : AppColors.borderOf(context);
     return InkWell(
       borderRadius: BorderRadius.circular(AppRadius.md),
@@ -946,7 +930,7 @@ class _AvatarChip extends StatelessWidget {
                   children: [
                     // The ring is the status: green for protected, amber when
                     // a permission is off or the device has gone quiet. A
-                    // removed app fills the whole avatar red instead — it must
+                    // removed app fills the whole avatar red instead â€” it must
                     // not read as just another shade of "needs attention".
                     Container(
                       padding: const EdgeInsets.all(2),

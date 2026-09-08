@@ -1249,6 +1249,23 @@ class _DeviceCard extends StatelessWidget {
                         color: AppColors.textPrimaryOf(context),
                       ),
                     ),
+                    // Only when it adds something: a device the parent never
+                    // renamed already shows its model as the name.
+                    if (device.deviceModel.isNotEmpty &&
+                        device.deviceModel != device.label)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Text(
+                          device.deviceModel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: AppColors.textMuted,
+                          ),
+                        ),
+                      ),
                     const SizedBox(height: 3),
                     // Status and version wrap rather than compete: a long
                     // status used to push the version off the end of the row.

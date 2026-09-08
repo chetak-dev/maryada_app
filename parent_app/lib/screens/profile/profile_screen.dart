@@ -5,6 +5,7 @@ import '../../models/app_user.dart';
 import '../../services/app_version.dart';
 import '../../services/auth_service.dart';
 import '../../services/parent_update.dart';
+import '../../theme/theme_controller.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/dialog_buttons.dart';
 
@@ -98,6 +99,52 @@ class ProfileScreen extends StatelessWidget {
                   ),
                 ),
               ],
+            ),
+          ),
+        ),
+        const SizedBox(height: AppSpacing.lg),
+        Text('Appearance', style: theme.textTheme.titleMedium),
+        const SizedBox(height: AppSpacing.sm),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: ValueListenableBuilder<ThemeMode>(
+              valueListenable: ThemeController.instance.mode,
+              builder: (context, mode, _) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<ThemeMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: ThemeMode.system,
+                        label: Text('System'),
+                        icon: Icon(Icons.brightness_auto_rounded),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.light,
+                        label: Text('Light'),
+                        icon: Icon(Icons.light_mode_rounded),
+                      ),
+                      ButtonSegment(
+                        value: ThemeMode.dark,
+                        label: Text('Dark'),
+                        icon: Icon(Icons.dark_mode_rounded),
+                      ),
+                    ],
+                    selected: {mode},
+                    onSelectionChanged: (s) =>
+                        ThemeController.instance.set(s.first),
+                  ),
+                  const SizedBox(height: AppSpacing.sm),
+                  Text(
+                    mode == ThemeMode.system
+                        ? 'Follows your phone\u2019s light or dark setting.'
+                        : 'Always ${mode == ThemeMode.dark ? 'dark' : 'light'}, whatever your phone does.',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: AppColors.textMuted),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
