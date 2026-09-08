@@ -115,18 +115,30 @@ object WebHistoryStore {
         recordParsedSearch(q, engine, now)
     }
 
+    /** Notified once per newly recorded search, after de-duplication, so a
+     *  results page that keeps firing events raises one alert and not a stream
+     *  of them. Set by the accessibility service. */
+    @Volatile var onSearch: ((query: String, engine: String) -> Unit)? = null
+
     private fun recordParsedSearch(query: String, engine: String, now: Long) {
         val key = "${engine.lowercase()}\u0000${query.lowercase()}"
+        var fresh = false
         synchronized(lock) {
-            if (key == activeSearchKey) return
-            activeSearchKey = key
-            if (key == lastSearchKey && now - lastSearchAt < SEARCH_DEDUPE_MS) return
-            searches.addLast(Search(query, engine, now))
-            while (searches.size > MAX_SEARCHES) searches.removeFirst()
-            lastSearchKey = key
-            lastSearchAt = now
-            dirty = true
+            if (key != activeSearchKey) {
+                activeSearchKey = key
+                if (key != lastSearchKey || now - lastSearchAt >= SEARCH_DEDUPE_MS) {
+                    searches.addLast(Search(query, engine, now))
+                    while (searches.size > MAX_SEARCHES) searches.removeFirst()
+                    lastSearchKey = key
+                    lastSearchAt = now
+                    dirty = true
+                    fresh = true
+                }
+            }
         }
+        // Outside the lock: the listener writes an alert and must never be able
+        // to block the capture path.
+        if (fresh) onSearch?.invoke(query, engine)
     }
 
     /** Stops timing when the browser leaves the foreground or the screen turns off. */

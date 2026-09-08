@@ -491,6 +491,24 @@ class GuardNestAccessibilityService : AccessibilityService() {
     }
 
     /** Leaves an unsafe video and says why, the same way a blocked page does. */
+    /** Reports a search whose wording matches a blocked keyword.
+     *
+     * Word-boundary matching, like chat and video: a query is a short string,
+     * and a substring hit ("ass" inside "class") would accuse a child of
+     * searching for something they never typed. Alert only — the results page
+     * itself is still judged by the URL and page-text guards.
+     */
+    private fun checkSearch(query: String, engine: String) {
+        val hit = ContentFilter.matchWords(query.lowercase()) ?: return
+        AlertLog.log(
+            this, "unsafeSearch",
+            "Searched \u201C$query\u201D on $engine (matched \u201C$hit\u201D)",
+            throttleKey = "search:${query.lowercase()}",
+            category = ContentFilter.categoryOf(hit) ?: WebFilter.REASON_CONTENT,
+        )
+    }
+
+    /** Leaves an unsafe video and says why, the same way a blocked page does. */
     private fun blockVideo(title: String, matched: String) {
         val category = ContentFilter.categoryOf(matched) ?: WebFilter.REASON_CONTENT
         showBlockPage(null, "Hare Krishna, this video may not be safe for you")
@@ -1531,7 +1549,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
     private fun enforceWebFilter(addressBarText: String) {
         val host = hostOf(addressBarText) ?: return
         val youtubeWeb = WebFilter.isYoutubeWeb(host)
-        val brandHit = ContentFilter.matchHost(host)
+        // A vouched-for domain still answers to the category blocklists below,
+        // so allowing one by mistake cannot open a known bad site.
+        val vouched = ContentFilter.isAllowedDomain(host)
+        val brandHit = if (vouched) null else ContentFilter.matchHost(host)
         val filterReason = WebFilter.reasonFor(host)
         if (!youtubeWeb && filterReason == null && brandHit == null) return
         // Show the block page (it bounces off the unsafe page first).
@@ -1616,6 +1637,9 @@ class GuardNestAccessibilityService : AccessibilityService() {
         // never block that. Also skip search-engine result pages (link lists).
         val curHost = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
         if (curHost == null || WebFilter.isSearchEngine(curHost)) return
+        // Reference and scripture sites discuss what this scan looks for, so a
+        // vouched-for domain is not read at all.
+        if (ContentFilter.isAllowedDomain(curHost)) return
         // Match each window's text independently so one text-heavy window can't
         // use up the character budget before the page's own window is scanned.
         var hit: String? = null
@@ -1792,6 +1816,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityController.service = this
+        // One hook covers both browser searches and the YouTube app's search
+        // box: the store funnels every capture through the same de-duplicated
+        // path, so an open results page alerts once rather than per event.
+        WebHistoryStore.onSearch = { query, engine -> checkSearch(query, engine) }
         // The stall clock has to stop the moment events flow again, or a kill
         // that repaired itself would still trip the lockbox 10 minutes later.
         ChildStore.setAccessibilityStallSince(this, 0L)
