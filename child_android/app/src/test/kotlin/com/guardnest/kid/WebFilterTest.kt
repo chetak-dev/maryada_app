@@ -21,6 +21,7 @@ class WebFilterTest {
             blockOtherBrowsers = false,
             categories = emptySet(),
             approvedBrowser = null,
+            allowIncognito = false,
         )
         WebFilter.updateSites(emptySet())
     }
@@ -122,6 +123,26 @@ class WebFilterTest {
             approvedBrowser = "org.mozilla.firefox",
         )
         assertEquals("org.mozilla.firefox", WebFilter.effectiveApprovedBrowser())
+    }
+
+    // The site admin's "allow incognito" switch reached only
+    // DeviceLockdown.setIncognitoAllowed, which is a Device Owner API and does
+    // nothing on a phone we do not own. The on-screen guard never saw it, so
+    // private browsing stayed blocked however the switch was set.
+    @Test
+    fun `the incognito setting reaches the policy`() {
+        assertFalse(WebFilter.allowIncognito)
+
+        WebFilter.updatePolicy(
+            enabled = true,
+            blockOtherBrowsers = false,
+            categories = emptySet(),
+            allowIncognito = true,
+        )
+        assertTrue(WebFilter.allowIncognito)
+
+        WebFilter.updateSites(setOf("example.com"))
+        assertTrue(WebFilter.allowIncognito)
     }
 
     @Test

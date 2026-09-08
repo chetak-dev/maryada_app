@@ -116,6 +116,7 @@ class EnforcementService : Service() {
         attachWebFilterListener()
         attachContentFilterListener()
         attachWebPolicyListener()
+        attachAlertPolicyListener()
         attachChildDocListener()
         attachReportingListener()
         registerPackageChanges()
@@ -331,10 +332,14 @@ class EnforcementService : Service() {
         )
     }
 
-    /** Follows the heartbeat cadence the parent derives from the family size. */
+    /** Follows the reporting budget the parent derives from the family size. */
     private fun attachReportingListener() {
         heartbeatMs = ChildStore.heartbeatMs(this, DEFAULT_HEARTBEAT_MS)
             .coerceIn(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS)
+        callHistoryMax = ChildStore.callHistoryMax(this, CallLogReporter.DEFAULT_MAX)
+            .coerceIn(MIN_CALL_HISTORY, MAX_CALL_HISTORY)
+        smsHistoryMax = ChildStore.smsHistoryMax(this, SmsReader.DEFAULT_MAX)
+            .coerceIn(MIN_SMS_HISTORY, MAX_SMS_HISTORY)
         val familyId = ChildStore.familyId(this) ?: return
         track(
             FirebaseFirestore.getInstance()
@@ -345,12 +350,33 @@ class EnforcementService : Service() {
                         Diag.warn(this, "reportingListener", e)
                         return@addSnapshotListener
                     }
-                    val published = (snap?.get("heartbeatMs") as? Number)?.toLong()
-                        ?: return@addSnapshotListener
-                    val next = published.coerceIn(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS)
-                    if (next == heartbeatMs) return@addSnapshotListener
-                    heartbeatMs = next
-                    ChildStore.setHeartbeatMs(this, next)
+                    if (snap == null) return@addSnapshotListener
+                    (snap.get("heartbeatMs") as? Number)?.toLong()?.let { published ->
+                        val next = published.coerceIn(MIN_HEARTBEAT_MS, MAX_HEARTBEAT_MS)
+                        if (next != heartbeatMs) {
+                            heartbeatMs = next
+                            ChildStore.setHeartbeatMs(this, next)
+                        }
+                    }
+                    // A longer history is not more writes - it is more bytes on
+                    // every write, re-read by every guardian watching. Never
+                    // trust the published number raw.
+                    (snap.get("callHistoryCap") as? Number)?.toInt()?.let { published ->
+                        val next = published.coerceIn(MIN_CALL_HISTORY, MAX_CALL_HISTORY)
+                        if (next != callHistoryMax) {
+                            callHistoryMax = next
+                            ChildStore.setCallHistoryMax(this, next)
+                            lastCallDigest = 0
+                        }
+                    }
+                    (snap.get("smsHistoryCap") as? Number)?.toInt()?.let { published ->
+                        val next = published.coerceIn(MIN_SMS_HISTORY, MAX_SMS_HISTORY)
+                        if (next != smsHistoryMax) {
+                            smsHistoryMax = next
+                            ChildStore.setSmsHistoryMax(this, next)
+                            lastSmsDigest = 0
+                        }
+                    }
                 }
         )
     }
@@ -386,6 +412,13 @@ class EnforcementService : Service() {
      */
     @Volatile
     private var heartbeatMs = DEFAULT_HEARTBEAT_MS
+
+    /** How many calls and messages this device keeps in the cloud. */
+    @Volatile
+    private var callHistoryMax = CallLogReporter.DEFAULT_MAX
+
+    @Volatile
+    private var smsHistoryMax = SmsReader.DEFAULT_MAX
 
     /** Periodically tells the parent this device is online (throttled). */
     private fun heartbeat() {
@@ -1137,7 +1170,7 @@ class EnforcementService : Service() {
         if (now - lastCallReport < CALLS_MS) return
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
-        val calls = CallLogReporter.recent(this) ?: return
+        val calls = CallLogReporter.recent(this, callHistoryMax) ?: return
         lastCallReport = now
         val payload = calls.map {
             mapOf(
@@ -1175,7 +1208,7 @@ class EnforcementService : Service() {
         if (now - lastSmsReport < SMS_MS) return
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
-        val messages = SmsReader.recent(this) ?: return
+        val messages = SmsReader.recent(this, smsHistoryMax) ?: return
         lastSmsReport = now
         val payload = messages.map {
             mapOf(
@@ -1567,6 +1600,35 @@ class EnforcementService : Service() {
      * site admin's per-category keyword lists plus any flat `keywords`. All are
      * unioned into the page-content block set and applied on every device.
      */
+    /**
+     * Which alert kinds and categories the site admin has silenced. Filtering
+     * here rather than in the parent app means a silenced event never becomes a
+     * write, so muting noise also costs nothing.
+     */
+    private fun attachAlertPolicyListener() {
+        track(
+            FirebaseFirestore.getInstance()
+                .collection("appConfig").document("alertPolicy")
+                .addSnapshotListener { snap, e ->
+                    if (e != null) {
+                        Diag.warn(this, "alertPolicyListener", e)
+                        return@addSnapshotListener
+                    }
+                    fun read(key: String): Set<String> {
+                        val out = HashSet<String>()
+                        (snap?.get(key) as? List<*>)?.forEach { item ->
+                            (item as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                                ?.let { out.add(it) }
+                        }
+                        return out
+                    }
+                    AlertLog.mutedTypes = read("mutedTypes")
+                    AlertLog.mutedCategories =
+                        read("mutedCategories").mapTo(HashSet()) { it.lowercase() }
+                }
+        )
+    }
+
     private fun attachContentFilterListener() {
         track(
             FirebaseFirestore.getInstance()
@@ -1636,6 +1698,7 @@ class EnforcementService : Service() {
                         enabled = true,
                         blockOtherBrowsers = snap?.getBoolean("blockOtherBrowsers") == true,
                         categories = cats,
+                        allowIncognito = allowIncognito,
                     )
                     if (cats.isNotEmpty()) {
                         Thread {
@@ -1677,8 +1740,8 @@ class EnforcementService : Service() {
                 Notification.Builder(this, CHANNEL_ID)
             else
                 @Suppress("DEPRECATION") Notification.Builder(this))
-                .setContentTitle("Maryada is active")
-                .setContentText("Family protection is on.")
+                .setContentTitle("Maryada is Active")
+                .setContentText("Your Eternal Protector, Always by Your Side")
                 .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
                 .setOngoing(true)
                 .apply {
@@ -1726,6 +1789,15 @@ class EnforcementService : Service() {
         // calling a healthy phone "not reporting".
         private const val MIN_HEARTBEAT_MS = 300_000L // 5 min
         private const val MAX_HEARTBEAT_MS = 1_800_000L // 30 min
+
+        // Bounds for the published history depth. The ceiling is what a single
+        // document can carry without the re-read on every change becoming the
+        // project's largest cost; the floor is the least that is still worth
+        // looking at.
+        private const val MIN_CALL_HISTORY = 100
+        private const val MAX_CALL_HISTORY = 600
+        private const val MIN_SMS_HISTORY = 75
+        private const val MAX_SMS_HISTORY = 400
         private const val LOCATION_MS = 300_000L
         private const val LOCATION_HISTORY_MS = 1_800_000L
         // A new place must be at least this far from the last one recorded, and

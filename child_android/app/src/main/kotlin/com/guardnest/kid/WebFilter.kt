@@ -32,6 +32,7 @@ object WebFilter {
         val enabledCategories: Set<String> = emptySet(),
         val blockOtherBrowsers: Boolean = false,
         val approvedBrowser: String? = null,
+        val allowIncognito: Boolean = false,
     )
 
     @Volatile
@@ -44,6 +45,13 @@ object WebFilter {
     val blockedSites: Set<String> get() = policy.blockedSites
     val enabledCategories: Set<String> get() = policy.enabledCategories
     val blockOtherBrowsers: Boolean get() = policy.blockOtherBrowsers
+
+    /**
+     * Whether private browsing is permitted. Device Owner enforces this through
+     * a managed browser config, but that call does nothing on a phone we do not
+     * own - which is most of them - so the on-screen guard has to read it too.
+     */
+    val allowIncognito: Boolean get() = policy.allowIncognito
 
     /** Applies the per-family custom blocked sites (from `rules/webFilter`). */
     @Synchronized
@@ -62,12 +70,14 @@ object WebFilter {
         blockOtherBrowsers: Boolean,
         categories: Set<String>,
         approvedBrowser: String? = policy.approvedBrowser,
+        allowIncognito: Boolean = policy.allowIncognito,
     ) {
         policy = policy.copy(
             enabled = enabled,
             blockOtherBrowsers = blockOtherBrowsers,
             enabledCategories = categories,
             approvedBrowser = approvedBrowser,
+            allowIncognito = allowIncognito,
         )
     }
 

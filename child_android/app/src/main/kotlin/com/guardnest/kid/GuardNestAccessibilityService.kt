@@ -1242,6 +1242,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
         if (!ChildStore.isPaired(this)) return false
         val now = System.currentTimeMillis()
         if (now - lastIncognitoAction < 1500) return false
+        // The site admin may permit private browsing. Device Owner would have
+        // enforced that through a managed config, but that call no-ops on a
+        // phone we do not own, so this guard is the only thing deciding.
+        if (WebFilter.allowIncognito) return false
         val root = try {
             rootInActiveWindow
         } catch (_: Exception) {
