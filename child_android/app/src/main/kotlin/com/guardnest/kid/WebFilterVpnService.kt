@@ -74,11 +74,13 @@ class WebFilterVpnService : VpnService() {
         } ?: return
         tunnel = tun
         running = true
+        active = true
         worker = Thread { runLoop(tun) }.apply { isDaemon = true; start() }
     }
 
     private fun stopFilter() {
         running = false
+        active = false
         rulesListener?.remove()
         rulesListener = null
         try {
@@ -348,6 +350,11 @@ class WebFilterVpnService : VpnService() {
         const val ACTION_STOP = "com.guardnest.kid.STOP_WEB_FILTER"
         private const val TAG = "GuardNestWebFilter"
         private const val VIRTUAL_DNS = "10.111.222.2"
+
+        /** True while our own tunnel is up, so [VpnWatch] can discount it. */
+        @Volatile
+        var active = false
+            private set
 
         /**
          * Starts the filter (requires one-time VPN consent to have been granted).

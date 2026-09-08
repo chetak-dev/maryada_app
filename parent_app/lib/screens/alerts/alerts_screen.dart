@@ -37,41 +37,87 @@ class AlertsScreen extends StatelessWidget {
 
 /// Resolves the guardian's granted family, then streams its children (for
 /// names) and its alert feed, grouped per child.
-class _LiveAlerts extends StatelessWidget {
+///
+/// Stateful purely to hold the streams: built inside `build()` they were
+/// re-subscribed on every rebuild, and each fresh subscription starts in
+/// `waiting` — which is why the screen flickered through a spinner.
+class _LiveAlerts extends StatefulWidget {
   const _LiveAlerts({required this.uid});
   final String uid;
 
   @override
+  State<_LiveAlerts> createState() => _LiveAlertsState();
+}
+
+class _LiveAlertsState extends State<_LiveAlerts> {
+  late final Stream<String> _family =
+      FamilyRepository.instance.watchMyFamilyId(widget.uid);
+
+  String _forFamily = '';
+  Stream<List<Child>>? _kids;
+  Stream<List<Alert>>? _alerts;
+
+  /// Rebuilds the dependent streams only when the family actually changes.
+  void _bind(String familyId) {
+    if (familyId == _forFamily && _kids != null) return;
+    _forFamily = familyId;
+    _kids = FamilyRepository.instance.watchScopedChildren(familyId);
+    _alerts = AlertsRepository.instance.watch(familyId);
+  }
+
+  @override
   Widget build(BuildContext context) {
     return StreamBuilder<String>(
-      stream: FamilyRepository.instance.watchMyFamilyId(uid),
+      stream: _family,
       builder: (context, famSnap) {
         if (famSnap.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
         }
         final familyId = famSnap.data ?? '';
         if (familyId.isEmpty) return _EmptyAlerts();
+        _bind(familyId);
         return StreamBuilder<List<Child>>(
-          stream: FamilyRepository.instance.watchScopedChildren(familyId),
+          stream: _kids,
           builder: (context, kidSnap) {
+            // The feed is filtered against this roster, so acting on an empty
+            // one would flash every alert as unattributed. Once it has arrived
+            // the last value is kept, so a later rebuild doesn't blank it.
+            if (!kidSnap.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
             final names = <String, String>{
               for (final c in (kidSnap.data ?? const <Child>[])) c.id: c.name,
             };
             return StreamBuilder<List<Alert>>(
-              stream: AlertsRepository.instance.watch(familyId),
+              stream: _alerts,
               builder: (context, snap) {
-                if (snap.connectionState == ConnectionState.waiting) {
+                if (!snap.hasData) {
                   return const Center(child: CircularProgressIndicator());
                 }
-                // Tamper events are surfaced on the device/profile screens, not
-                // here — parents asked to keep this list to content alerts only.
+                // Tamper is deliberately absent: the parent asked not to be
+                // told every time a protection is toggled. It still reaches
+                // them through the profile and device screens.
+                //
+                // The feed is family-wide, so it is cut to the profiles this
+                // guardian may see. Without that a scoped parent still got an
+                // alert for every other child, merely without their name.
                 final relevant = (snap.data ?? const <Alert>[])
                     .where((a) =>
-                        a.type != AlertType.unknown && a.type != AlertType.tamper)
+                        a.type != AlertType.unknown &&
+                        a.type != AlertType.tamper &&
+                        names.containsKey(a.childId))
                     .toList();
-                if (relevant.isEmpty) return _EmptyAlerts();
+                // A device that has stopped reporting cannot say so itself, so
+                // the one failure that hides every other one is the one nobody
+                // was told about. Worked out here, from the roster, and put at
+                // the top because it outranks anything the feed can carry.
+                final feed = [
+                  ...silentDeviceAlerts(kidSnap.data ?? const <Child>[]),
+                  ...relevant,
+                ];
+                if (feed.isEmpty) return _EmptyAlerts();
                 return _AlertFeed(
-                  alerts: relevant,
+                  alerts: feed,
                   nameFor: (id) => names[id] ?? 'Device',
                 );
               },
@@ -85,30 +131,33 @@ class _LiveAlerts extends StatelessWidget {
 
 /// What the feed is narrowed to. Alerts are worth acting on in different ways —
 /// a blocked site is handled, a message the child actually received is not.
-enum _Filter { all, websites, messages, videos }
+enum _Filter { all, security, websites, searches, messages, videos }
 
 extension on _Filter {
   String get label => switch (this) {
     _Filter.all => 'All',
+    _Filter.security => 'Security',
     _Filter.websites => 'Websites',
+    _Filter.searches => 'Searches',
     _Filter.messages => 'Messages',
     _Filter.videos => 'Videos',
   };
 
   bool matches(Alert a) => switch (this) {
     _Filter.all => true,
+    _Filter.security => a.type.isSecurity,
     _Filter.websites => a.type == AlertType.blockedWebsite,
+    _Filter.searches => a.type == AlertType.unsafeSearch,
     _Filter.messages => a.type == AlertType.unsafeMessage,
     _Filter.videos => a.type == AlertType.unsafeVideo,
   };
 }
 
-/// A flat, newest-first feed across the whole family.
+/// Alerts grouped under the profile they belong to, newest profile first.
 ///
-/// These used to be collapsed under one card per child, so nothing at all was
-/// visible until a parent tapped a name — and with fifty profiles the newest
-/// alert could be several taps deep. Time order is what matters here; the
-/// child's name rides on each row instead.
+/// A flat feed read as one long list in which every row had to repeat the
+/// child's name; grouping puts each child's alerts together while a profile
+/// with nothing to report simply doesn't appear.
 class _AlertFeed extends StatefulWidget {
   const _AlertFeed({required this.alerts, required this.nameFor});
   final List<Alert> alerts;
@@ -121,11 +170,26 @@ class _AlertFeed extends StatefulWidget {
 class _AlertFeedState extends State<_AlertFeed> {
   _Filter _filter = _Filter.all;
 
+  // Collapsed by default: with a dozen profiles the page opened as a wall of
+  // cards, and the point of grouping is to see who needs attention first.
+  final _expanded = <String>{};
+
   int _countFor(_Filter f) => widget.alerts.where(f.matches).length;
+
+  /// Profiles in the order their newest alert arrived. The incoming list is
+  /// already newest-first, so first sighting is the freshest.
+  List<MapEntry<String, List<Alert>>> _grouped(List<Alert> visible) {
+    final byChild = <String, List<Alert>>{};
+    for (final a in visible) {
+      (byChild[a.childId] ??= <Alert>[]).add(a);
+    }
+    return byChild.entries.toList();
+  }
 
   @override
   Widget build(BuildContext context) {
     final visible = widget.alerts.where(_filter.matches).toList();
+    final groups = _grouped(visible);
     return Column(
       children: [
         SizedBox(
@@ -149,23 +213,140 @@ class _AlertFeedState extends State<_AlertFeed> {
         Expanded(
           child: visible.isEmpty
               ? _EmptyAlerts()
-              : ListView.separated(
+              : ListView.builder(
                   padding: const EdgeInsets.fromLTRB(
                     AppSpacing.md,
                     AppSpacing.sm,
                     AppSpacing.md,
                     AppSpacing.xxl,
                   ),
-                  itemCount: visible.length,
-                  separatorBuilder: (_, _) =>
-                      const SizedBox(height: AppSpacing.sm),
-                  itemBuilder: (_, i) => _AlertCard(
-                    alert: visible[i],
-                    childName: widget.nameFor(visible[i].childId),
-                  ),
+                  itemCount: groups.length,
+                  itemBuilder: (_, i) {
+                    final g = groups[i];
+                    final open = _expanded.contains(g.key);
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: AppSpacing.sm),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _ProfileHeading(
+                            name: widget.nameFor(g.key),
+                            count: g.value.length,
+                            expanded: open,
+                            newest: g.value.first,
+                            onTap: () => setState(() {
+                              if (open) {
+                                _expanded.remove(g.key);
+                              } else {
+                                _expanded.add(g.key);
+                              }
+                            }),
+                          ),
+                          if (open) ...[
+                            const SizedBox(height: AppSpacing.sm),
+                            for (final a in g.value) ...[
+                              _AlertCard(alert: a, childName: ''),
+                              const SizedBox(height: AppSpacing.sm),
+                            ],
+                          ],
+                        ],
+                      ),
+                    );
+                  },
                 ),
         ),
       ],
+    );
+  }
+}
+
+/// The tappable summary row for one profile's alerts.
+class _ProfileHeading extends StatelessWidget {
+  const _ProfileHeading({
+    required this.name,
+    required this.count,
+    required this.expanded,
+    required this.newest,
+    required this.onTap,
+  });
+
+  final String name;
+  final int count;
+  final bool expanded;
+
+  /// Shown while collapsed, so the row still says what happened.
+  final Alert newest;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppColors.surfaceOf(context),
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            border: Border.all(color: AppColors.borderOf(context)),
+          ),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 15,
+                backgroundColor: AppColors.avatarFor(name),
+                child: Text(
+                  name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(width: AppSpacing.sm),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                        color: AppColors.textPrimaryOf(context),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      expanded
+                          ? '$count alert${count == 1 ? '' : 's'}'
+                          : '$count \u00b7 latest ${newest.type.label.toLowerCase()} \u00b7 ${newest.timeAgo}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: newest.type.color,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                expanded
+                    ? Icons.keyboard_arrow_up_rounded
+                    : Icons.keyboard_arrow_down_rounded,
+                color: AppColors.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
@@ -206,7 +387,9 @@ class _AlertCard extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        childName,
+                        // The profile is named by the group heading, so the row
+                        // leads with what happened instead of repeating it.
+                        childName.isEmpty ? alert.type.label : childName,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),

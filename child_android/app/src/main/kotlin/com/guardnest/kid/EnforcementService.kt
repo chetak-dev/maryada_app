@@ -76,6 +76,7 @@ class EnforcementService : Service() {
                 guardAccessibility()
                 heartbeat()
                 enforce()
+                VpnWatch.check(this@EnforcementService)
                 reportLocation()
                 reportWebHistory()
                 reportCallHistory()
@@ -1415,7 +1416,9 @@ class EnforcementService : Service() {
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
         val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        val apps = AppBlocker.launchableApps(this).map {
+        val installed = AppBlocker.launchableApps(this)
+        AppInstallWatch.sync(this, installed)
+        val apps = installed.map {
             mapOf("packageName" to it.packageName, "appName" to it.label)
         }
         if (apps.isEmpty()) return
@@ -1594,6 +1597,13 @@ class EnforcementService : Service() {
                     }
                     ContentFilter.backendKeywords = words
                     ContentFilter.backendByCategory = byCategory
+                    val allowed = HashSet<String>()
+                    (snap?.get("allowedDomains") as? List<*>)?.forEach { item ->
+                        (item as? String)?.trim()?.lowercase()
+                            ?.removePrefix("www.")
+                            ?.takeIf { it.length >= 3 }?.let { allowed.add(it) }
+                    }
+                    ContentFilter.allowedDomains = allowed
                 }
         )
     }

@@ -69,6 +69,12 @@ object ChildStore {
     // Set once the shared pre-per-device usage document has been cleaned up.
     private const val KEY_LEGACY_USAGE_DROPPED = "legacyUsageDropped"
 
+    /** Packages seen on the last inventory, so a new one can be spotted. */
+    private const val KEY_KNOWN_PACKAGES = "knownPackages"
+
+    /** Whether a VPN was up last time we looked, so only changes are alerted. */
+    private const val KEY_VPN_ACTIVE = "vpnActive"
+
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -191,6 +197,22 @@ object ChildStore {
 
     fun setLegacyUsageDropped(ctx: Context, value: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_LEGACY_USAGE_DROPPED, value).apply()
+    }
+
+    /** Packages present at the last inventory. Empty before the first one. */
+    fun knownPackages(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_KNOWN_PACKAGES, emptySet()) ?: emptySet()
+
+    fun setKnownPackages(ctx: Context, packages: Set<String>) {
+        // SharedPreferences keeps the instance it is handed, so store a copy.
+        prefs(ctx).edit().putStringSet(KEY_KNOWN_PACKAGES, HashSet(packages)).apply()
+    }
+
+    fun vpnActive(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_VPN_ACTIVE, false)
+
+    fun setVpnActive(ctx: Context, value: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_VPN_ACTIVE, value).apply()
     }
 
     /** The family's display name (shown on the status screen), if known. */

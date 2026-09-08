@@ -10,7 +10,10 @@ class AlertsRepository {
   AlertsRepository._();
   static final instance = AlertsRepository._();
 
-  Stream<List<Alert>> watch(String familyId, {int limit = 50}) {
+  /// [limit] is family-wide, not per child: a household with a dozen profiles
+  /// shares it, so a busy day on one device used to push every other child's
+  /// alerts off the end before the parent ever saw them.
+  Stream<List<Alert>> watch(String familyId, {int limit = 250}) {
     return Db.families
         .doc(familyId)
         .collection('alerts')
