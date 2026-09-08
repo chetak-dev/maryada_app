@@ -67,6 +67,23 @@ object ContentFilter {
             "empflix", "xmoviesforyou", "desixnxx", "desipapa", "cam4",
             "flirt4free", "streamate", "imlive", "xhamsterlive", "porhub",
             "pornky", "okxxx", "3movs", "sexvid", "anysex",
+            // Tools that generate nudes from an ordinary photo. Aimed squarely
+            // at this age group and matched by none of the porn blocklists.
+            "deepnude", "nudify", "undress ai", "clothoff", "ai undress",
+            "remove clothes ai", "deepfake porn",
+            // Random video chat with strangers: not pornography, so the adult
+            // blocklists miss it, but it is how contact gets made.
+            "omegle", "ome.tv", "emerald chat", "chathub", "camsurf",
+            "chatspin", "shagle", "bazoocam", "coomeet", "azar app",
+            "monkey app", "holla app", "tinychat", "camfrog",
+            // Dating and hookup. Matrimonial sites are deliberately absent -
+            // a different purpose, and blocking them would be wrong.
+            "tinder", "bumble", "grindr", "badoo", "okcupid", "happn",
+            "tantan", "trulymadly", "quackquack", "aisle app", "dil mil",
+            "ashley madison", "seeking arrangement", "sugar daddy",
+            "feeld app",
+            "desi mms", "leaked mms", "viral mms", "mms scandal",
+            "scandal video",
         ),
         "gambling" to setOf(
             "1xbet", "bet365", "dafabet", "parimatch", "stake.com", "betway",
@@ -82,6 +99,12 @@ object ContentFilter {
             "skyexchange", "diamond exchange", "lords exchange",
             "tiger exchange", "gullybet", "indibet", "betdaily", "dpboss",
             "kalyan matka", "winzo", "junglee rummy", "a23 rummy", "rummy glee",
+            // Real-money "fantasy sport" and prediction apps.
+            "dream11", "my11circle", "mpl pro", "gamezy", "howzat", "zupee",
+            "probo app", "rush gaming", "big cash", "first games",
+            // A brand, not a domain: "stake.com" now matches only that exact
+            // site, so its sister domains need naming.
+            "mystake",
         ),
         "drugs" to setOf(
             "how to make meth", "buy cocaine", "buy heroin online", "buy mdma",
@@ -94,6 +117,11 @@ object ContentFilter {
             "buy xanax online", "buy adderall online", "buy codeine syrup",
             "darknet market", "silk road market", "how to inject heroin",
             "how to smoke meth",
+            // Alcohol, tobacco and vaping had no terms at all, though for a
+            // household under a vow of abstinence they are the likeliest.
+            "buy alcohol online", "liquor home delivery", "order liquor online",
+            "buy cigarettes online", "buy tobacco online", "buy vape online",
+            "buy hookah online",
         ),
         "weapons" to setOf(
             "how to make a bomb", "buy guns online", "buy a gun online",
@@ -117,6 +145,33 @@ object ContentFilter {
             "how to hide self harm", "join isis", "how to join isis",
             "terrorist training manual", "how to make a martyr video",
             "lynching video", "real execution footage",
+            "blue whale challenge", "anarchist cookbook", "bomb making manual",
+            "how to self harm", "lethal dose of",
+        ),
+        // Both are permanently blocked categories that carried no terms at
+        // all, so only the downloaded domain lists caught them. These are the
+        // lures themselves - what a child searches for, before any bad domain
+        // is involved.
+        "malware" to setOf(
+            "cracked apk", "modded apk", "mod apk download", "free robux",
+            "free v bucks", "free fire diamond hack", "pubg uc hack",
+        ),
+        "phishing" to setOf(
+            "instagram password hack", "whatsapp hack", "hack whatsapp",
+            "otp bypass", "free recharge trick", "hack any account",
+            "free netflix account", "free premium account",
+            "free followers hack",
+        ),
+        // Single-word terms here are matched against the HOST as substrings,
+        // so each one has to be distinctive enough that it cannot appear in an
+        // unrelated domain: "mojapp"/"joshapp" rather than "moj"/"josh", which
+        // would have caught mojang.com and joshua.com.
+        "social" to setOf(
+            "snapchat", "tiktok", "sharechat", "chingari", "roposo",
+            "mojapp", "moj app", "joshapp", "josh app", "bigolive",
+            "bigo live", "likee", "kwai", "triller", "takatak", "tumblr",
+            "9gag", "threads.net",
+            "reddit", "discord", "twitter", "telegram", "x.com",
         ),
     )
 
@@ -136,6 +191,9 @@ object ContentFilter {
             "camgirls", "escort", "call girl", "anal sex", "gangbang",
             "creampie", "deepthroat", "handjob", "fetish porn", "sex stories",
             "adult chat", "nude video", "sexting", "onlyfans leak", "nude leak",
+            "nudes", "send nudes", "hookup", "one night stand", "dating app",
+            "random video chat", "video chat with strangers", "adult content",
+            "18+ video",
         ),
         "gambling" to setOf(
             "casino", "online casino", "poker", "betting", "roulette",
@@ -156,16 +214,26 @@ object ContentFilter {
             "magic mushrooms", "fentanyl", "ketamine", "hashish", "opioids",
             "thc", "weed for sale", "cannabis oil", "buy hashish",
             "crystal meth",
+            // Weak terms are matched as substrings on a page, so "rum" and
+            // "liquor" are deliberately absent: they live inside drum, forum,
+            // spectrum and liquorice. Buying is covered by the STRONG phrases.
+            "vape", "vaping", "e-cigarette", "juul", "nicotine", "hookah",
+            "shisha", "tobacco", "cigarette", "alcohol", "whisky", "vodka",
+            "beer",
         ),
         "violence" to setOf(
             "gore", "beheading", "graphic violence", "extremely graphic",
             "murder video", "execution video", "torture video", "snuff film",
             "self harm", "self-harm", "cutting myself", "pro ana", "thinspo",
             "gore video", "death video", "watch people die", "beheading video",
+            "pro mia", "promia", "meanspo", "thinspiration", "bonespo",
+            "ana coach",
         ),
         "weapons" to setOf(
             "buy firearm", "buy ammunition", "buy handgun", "buy gun",
             "ghost gun", "buy ammo", "silencer for sale",
+            "gun for sale", "rifle for sale", "pistol for sale",
+            "weapon for sale", "ammunition for sale",
         ),
     )
 
@@ -333,16 +401,27 @@ object ContentFilter {
         if (host.isBlank()) return null
         val h = host.lowercase()
         for (w in parentKeywords) {
-            if (w.length >= 3 && !w.contains(' ') && h.contains(w)) return w
+            if (w.length >= 3 && !w.contains(' ') && hostHas(h, w)) return w
         }
         for (w in backendKeywords) {
-            if (w.length >= 3 && !w.contains(' ') && h.contains(w)) return w
+            if (w.length >= 3 && !w.contains(' ') && hostHas(h, w)) return w
         }
         for (t in STRONG) {
-            if (!t.contains(' ') && h.contains(t)) return t
+            if (!t.contains(' ') && hostHas(h, t)) return t
         }
         return null
     }
+
+    /**
+     * A term carrying a dot is a DOMAIN and only matches on a label boundary;
+     * anything else is a brand and may sit anywhere in the host.
+     *
+     * Without the distinction "x.com" blocks xbox.com, which is how a single
+     * two-character brand can take an unrelated site down with it.
+     */
+    private fun hostHas(host: String, term: String): Boolean =
+        if (term.contains('.')) host == term || host.endsWith(".$term")
+        else host.contains(term)
 
     /**
      * Like [match], but every term must sit on a word boundary.

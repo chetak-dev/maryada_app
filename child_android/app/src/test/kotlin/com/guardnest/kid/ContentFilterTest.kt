@@ -164,6 +164,109 @@ class ContentFilterTest {
         assertNull(ContentFilter.matchWords("we met at the stakeholder review"))
     }
 
+    // ---- the newly added vocabulary, and what it must NOT do ----
+
+    // Weak terms are matched as SUBSTRINGS on a page, which is why "rum" was
+    // left out: it lives inside drum, forum, rummy and spectrum. If anyone adds
+    // it later, this is the test that should stop them.
+    @Test
+    fun `no weak term fires inside an innocent word`() {
+        val innocent = "the drummer played in the forum about the spectrum " +
+            "of instruments, and the class notes mention a beeper"
+        assertNull(ContentFilter.match(innocent))
+    }
+
+    // One intoxicant word on its own is a mention, not a page worth blocking.
+    @Test
+    fun `a single mention of alcohol does not block a page`() {
+        assertNull(ContentFilter.match("the recipe calls for a splash of beer"))
+    }
+
+    // "liquor" hides inside "liquorice", and a sweet-shop page could carry
+    // "alcohol" too - which would have been the two distinct hits needed.
+    @Test
+    fun `a confectionery page is not blocked`() {
+        assertNull(
+            ContentFilter.match(
+                "our liquorice sweets contain no alcohol and no gelatine"
+            )
+        )
+    }
+
+    @Test
+    fun `a page selling intoxicants does block`() {
+        assertNotNull(ContentFilter.match("buy alcohol online with liquor home delivery"))
+    }
+
+    @Test
+    fun `dating and stranger-chat brands are caught`() {
+        assertEquals("tinder", ContentFilter.matchWords("he installed tinder yesterday"))
+        assertEquals("omegle", ContentFilter.matchHost("omegle.com"))
+        assertEquals("nudify", ContentFilter.matchHost("nudify.online"))
+    }
+
+    @Test
+    fun `the lure categories that had no words now have them`() {
+        assertNotNull(ContentFilter.match("free robux generator no survey"))
+        assertNotNull(ContentFilter.match("instagram password hack tool"))
+        assertEquals("malware", ContentFilter.categoryOf("cracked apk"))
+        assertEquals("phishing", ContentFilter.categoryOf("otp bypass"))
+    }
+
+    // "aisle" and "monkey" alone are ordinary words, so those entries carry
+    // "app" deliberately. A supermarket page must survive.
+    @Test
+    fun `ordinary words behind an app name do not misfire`() {
+        assertNull(ContentFilter.match("walk down the aisle past the monkey bars"))
+    }
+
+    @Test
+    fun `social apps are blocked by host`() {
+        assertEquals("snapchat", ContentFilter.matchHost("www.snapchat.com"))
+        assertEquals("tiktok", ContentFilter.matchHost("tiktok.com"))
+        assertEquals("sharechat", ContentFilter.matchHost("sharechat.com"))
+        assertEquals("social", ContentFilter.categoryOf("snapchat"))
+    }
+
+    // Host terms are matched as substrings, so a short brand would take
+    // unrelated domains with it. This is why the entries read "mojapp" and
+    // "joshapp" rather than "moj" and "josh".
+    @Test
+    fun `a short social brand does not take unrelated domains with it`() {
+        assertNull(ContentFilter.matchHost("mojang.com"))
+        assertNull(ContentFilter.matchHost("joshua.org"))
+        assertNull(ContentFilter.matchHost("thriller-movies.com"))
+    }
+
+    // A dotted term is a domain, not a brand: as a substring "x.com" sits
+    // inside "xbox.com", so the two-character brand would have blocked an
+    // unrelated site.
+    @Test
+    fun `a dotted term matches the domain and not a longer one`() {
+        assertEquals("x.com", ContentFilter.matchHost("x.com"))
+        assertEquals("x.com", ContentFilter.matchHost("www.x.com"))
+        assertNull(ContentFilter.matchHost("xbox.com"))
+        assertNull(ContentFilter.matchHost("linux.community"))
+    }
+
+    @Test
+    fun `the remaining social platforms are blocked`() {
+        assertEquals("reddit", ContentFilter.matchHost("old.reddit.com"))
+        assertEquals("discord", ContentFilter.matchHost("discord.gg"))
+        assertEquals("telegram", ContentFilter.matchHost("web.telegram.org"))
+        assertNull(ContentFilter.matchHost("telegraph.co.uk"))
+    }
+
+    // Domain matching stopped "stake.com" catching its sister sites, so the
+    // brand is named separately. It also stopped "ome.tv" blocking home.tv,
+    // which it had been doing silently.
+    @Test
+    fun `narrowing dotted terms did not lose real sites`() {
+        assertNotNull(ContentFilter.matchHost("mystake.com"))
+        assertEquals("stake.com", ContentFilter.matchHost("stake.com"))
+        assertNull(ContentFilter.matchHost("home.tv"))
+    }
+
     @Test
     fun `blank text is always safe`() {
         assertNull(ContentFilter.match(""))
