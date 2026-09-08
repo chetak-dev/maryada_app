@@ -359,11 +359,15 @@ class MainActivity : Activity() {
             requestApplyInsets()
         }
 
-        // Brand mark — the transparent artwork as-is, no backing card.
+        // Brand mark on a soft plate, so the transparent artwork keeps its own
+        // shape against the gradient instead of dissolving into it.
         header.addView(ImageView(this).apply {
             setImageResource(R.drawable.maryada_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
-            val size = dp(48)
+            val size = dp(46)
+            val pad = dp(5)
+            setPadding(pad, pad, pad, pad)
+            background = circle(Color.WHITE).apply { alpha = 38 }
             layoutParams = LinearLayout.LayoutParams(size, size)
         })
 
@@ -376,24 +380,30 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply {
                 text = "Maryada"
                 setTextColor(Color.WHITE)
-                textSize = 21f
+                textSize = 22f
                 typeface = Typeface.DEFAULT_BOLD
+                // A wordmark, not a sentence: the extra tracking is what stops
+                // it reading like body text set in bold.
+                letterSpacing = 0.04f
             })
             addView(TextView(this@MainActivity).apply {
                 text = versionLabel()
-                setTextColor(Color.parseColor("#E0E7FF"))
-                textSize = 12f
+                setTextColor(Color.parseColor("#C7D2FE"))
+                textSize = 11f
+                letterSpacing = 0.08f
+                alpha = 0.9f
             })
         })
 
-        // Light/dark toggle — always available at the front.
+        // Light/dark toggle. Text-style glyphs, not emoji: a colour emoji sits
+        // badly on a brand gradient and renders differently on every ROM.
         header.addView(TextView(this).apply {
-            text = if (isDark) "\u2600\uFE0F" else "\uD83C\uDF19" // sun / moon
-            textSize = 20f
+            text = if (isDark) "\u2600" else "\u263D"
+            textSize = 19f
+            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            val size = dp(44)
-            background = rounded(Color.parseColor("#FFFFFF"), dp(14), Color.TRANSPARENT, 0)
-                .apply { alpha = 60 }
+            val size = dp(38)
+            background = circle(Color.WHITE).apply { alpha = 46 }
             layoutParams = LinearLayout.LayoutParams(size, size)
             isClickable = true
             setOnClickListener {
@@ -407,12 +417,13 @@ class MainActivity : Activity() {
         // Everything the child rarely needs (uninstall) hides behind this.
         header.addView(TextView(this).apply {
             text = "\u22EE"
-            textSize = 20f
+            textSize = 19f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            val size = dp(36)
+            val size = dp(38)
+            background = circle(Color.WHITE).apply { alpha = 46 }
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                leftMargin = dp(4)
+                leftMargin = dp(8)
             }
             isClickable = true
             setOnClickListener { showMoreMenu() }
@@ -844,29 +855,23 @@ class MainActivity : Activity() {
         val col = card()
 
         col.addView(TextView(this).apply {
-            text = "\uD83C\uDFE6  Using a banking or UPI app"
+            text = "\uD83C\uDFE6  Follow the below steps incase you want to use a " +
+                "UPI/Banking app"
             textSize = 16f
             setTextColor(cInk)
             typeface = Typeface.DEFAULT_BOLD
-        })
-        col.addView(gap(dp(4)))
-        col.addView(TextView(this).apply {
-            text = "Banking apps refuse to open while App blocking is on. " +
-                "Follow these steps \u2014 you do not need to ask anyone."
-            textSize = 13.5f
-            setTextColor(cMuted)
             setLineSpacing(dp(3).toFloat(), 1f)
         })
         col.addView(gap(dp(14)))
 
         val steps = listOf(
-            "Tap the button below.",
+            "Tap the button below - \u201CRequest Temporary Access\u201D.",
             "Confirm \u201CTurn off\u201D. App blocking switches off.",
             "Only your allowed apps open now \u2014 everything else stays locked. " +
                 "That is normal.",
             "Finish your banking work.",
             "Come back here and switch \u201CApp blocking\u201D back on.",
-            "Your apps all work again, and your parent is told protection is back.",
+            "Your apps will all work again.",
         )
         steps.forEachIndexed { i, text ->
             if (i > 0) col.addView(gap(dp(10)))
@@ -874,7 +879,7 @@ class MainActivity : Activity() {
         }
 
         col.addView(gap(dp(16)))
-        col.addView(filledButton("Request temporary access") { onTemporaryAccess() })
+        col.addView(filledButton("Request Temporary Access") { onTemporaryAccess() })
         return col
     }
 
