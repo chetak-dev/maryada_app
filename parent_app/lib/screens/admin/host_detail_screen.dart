@@ -1,11 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../data/family_repository.dart';
 import '../../data/hosts_repository.dart';
 import '../../models/app_user.dart';
-import '../../models/child.dart';
-import '../../models/family.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/feedback.dart';
 import '../../widgets/typed_danger_dialog.dart';
@@ -16,6 +13,33 @@ import '../../widgets/status_pill.dart';
 /// status controls, plus the families and children they manage.
 class HostDetailScreen extends StatelessWidget {
   const HostDetailScreen({super.key, required this.host});
+
+  final AppUser host;
+
+  @override
+  Widget build(BuildContext context) {
+    // Live: the controls below are edited one after another, and a snapshot
+    // passed in from the list went stale on the first save â€” the admin had to
+    // leave and come back to see what they had just changed.
+    return StreamBuilder<AppUser?>(
+      stream: HostsRepository.instance.watchHost(host.uid),
+      initialData: host,
+      builder: (context, snap) {
+        final live = snap.data;
+        if (live == null) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('Parent')),
+            body: const Center(child: Text('This parent was removed.')),
+          );
+        }
+        return _HostDetailBody(host: live);
+      },
+    );
+  }
+}
+
+class _HostDetailBody extends StatelessWidget {
+  const _HostDetailBody({required this.host});
 
   final AppUser host;
 
@@ -43,8 +67,8 @@ class HostDetailScreen extends StatelessWidget {
                   title: const Text('Access',
                       style: TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text(host.access == AccessLevel.edit
-                      ? 'Edit — can add children & change rules'
-                      : 'View only — read-only'),
+                      ? 'Edit â€” can add children & change rules'
+                      : 'View only â€” read-only'),
                   trailing: const Icon(Icons.chevron_right_rounded,
                       color: AppColors.textMuted),
                   onTap: () => _editAccess(context),
@@ -83,10 +107,6 @@ class HostDetailScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: AppSpacing.lg),
-          Text('Families & children', style: theme.textTheme.titleMedium),
-          const SizedBox(height: AppSpacing.sm),
-          _Families(hostUid: host.uid),
-          const SizedBox(height: AppSpacing.lg),
           OutlinedButton.icon(
             onPressed: () => _confirmRemove(context),
             icon: const Icon(Icons.person_remove_rounded,
@@ -110,7 +130,7 @@ class HostDetailScreen extends StatelessWidget {
       builder: (ctx) => TypedDangerDialog(
         title: 'Remove this parent?',
         warning:
-            'This removes ${host.email}’s access. They’ll be blocked until '
+            'This removes ${host.email}â€™s access. Theyâ€™ll be blocked until '
             'you grant access again. Their families and profiles are not '
             'deleted.',
         prompt: 'Type their email address to confirm:',
@@ -123,7 +143,7 @@ class HostDetailScreen extends StatelessWidget {
       await HostsRepository.instance.delete(host.uid);
     } catch (e) {
       messenger.showSnackBar(
-        SnackBar(content: Text('Couldn’t remove — ${friendlyError(e)}')),
+        SnackBar(content: Text('Couldnâ€™t remove â€” ${friendlyError(e)}')),
       );
       return;
     }
@@ -237,122 +257,6 @@ class _HostHeader extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _Families extends StatelessWidget {
-  const _Families({required this.hostUid});
-  final String hostUid;
-
-  @override
-  Widget build(BuildContext context) {
-    return StreamBuilder<List<FamilyModel>>(
-      stream: FamilyRepository.instance.watchFamilies(hostUid),
-      builder: (context, snap) {
-        if (snap.connectionState == ConnectionState.waiting) {
-          return const Padding(
-            padding: EdgeInsets.all(AppSpacing.lg),
-            child: Center(child: CircularProgressIndicator()),
-          );
-        }
-        final families = snap.data ?? const <FamilyModel>[];
-        if (families.isEmpty) {
-          return Card(
-            child: Padding(
-              padding: const EdgeInsets.all(AppSpacing.lg),
-              child: Center(
-                child: Text('This parent has no family yet.',
-                    style: TextStyle(
-                        color: AppColors.textSecondaryOf(context))),
-              ),
-            ),
-          );
-        }
-        return Column(
-          children: [
-            for (final f in families) ...[
-              _FamilyCard(family: f),
-              const SizedBox(height: AppSpacing.sm),
-            ],
-          ],
-        );
-      },
-    );
-  }
-}
-
-class _FamilyCard extends StatelessWidget {
-  const _FamilyCard({required this.family});
-  final FamilyModel family;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(AppSpacing.md),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.family_restroom_rounded,
-                    color: AppColors.primary, size: 20),
-                const SizedBox(width: AppSpacing.sm),
-                Text(family.name,
-                    style: const TextStyle(fontWeight: FontWeight.w700)),
-              ],
-            ),
-            const SizedBox(height: AppSpacing.sm),
-            StreamBuilder<List<Child>>(
-              stream: FamilyRepository.instance.watchChildren(family.id),
-              builder: (context, snap) {
-                final kids = snap.data ?? const <Child>[];
-                if (kids.isEmpty) {
-                  return const Padding(
-                    padding: EdgeInsets.only(left: 28, top: 2, bottom: 2),
-                    child: Text('No children linked.',
-                        style: TextStyle(
-                            color: AppColors.textMuted, fontSize: 13)),
-                  );
-                }
-                return Column(
-                  children: [
-                    for (final c in kids)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            CircleAvatar(
-                              radius: 14,
-                              backgroundColor: c.avatarColor,
-                              child: Text(c.initials,
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700)),
-                            ),
-                            const SizedBox(width: AppSpacing.sm),
-                            Expanded(
-                              child: Text(c.name,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w600)),
-                            ),
-                            StatusPill(
-                              label: c.effectiveStatus.label,
-                              color: c.effectiveStatus.color,
-                              icon: c.effectiveStatus.icon,
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ],
-        ),
       ),
     );
   }

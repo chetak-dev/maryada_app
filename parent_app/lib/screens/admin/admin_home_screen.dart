@@ -19,6 +19,7 @@ import '../../widgets/typed_danger_dialog.dart';
 import '../../data/retention_service.dart';
 import '../publish_update/publish_update_screen.dart';
 import 'clear_data_screen.dart';
+import 'allowed_domains_screen.dart';
 import 'content_keywords_screen.dart';
 import 'family_tags_screen.dart';
 import 'host_detail_screen.dart';
@@ -394,7 +395,7 @@ class _FamilyAdminCardState extends State<_FamilyAdminCard> {
               ),
             ),
             IconButton(
-              tooltip: 'Tags',
+              tooltip: 'Sections',
               onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (_) => FamilyTagsScreen(
@@ -469,6 +470,14 @@ class _AdminToolsPage extends StatelessWidget {
                   title: 'Content keywords',
                   subtitle: 'Blocked words per category',
                   screen: const ContentKeywordsScreen(),
+                ),
+                const Divider(height: 1, indent: 56),
+                _tile(
+                  context,
+                  icon: Icons.verified_user_outlined,
+                  title: 'Trusted sites',
+                  subtitle: 'Skip content checks on these domains',
+                  screen: const AllowedDomainsScreen(),
                 ),
                 const Divider(height: 1, indent: 56),
                 _tile(
@@ -650,7 +659,7 @@ Future<void> _inviteHost(BuildContext context) async {
                 ),
                 if (tags.isNotEmpty) ...[
                   const SizedBox(height: AppSpacing.md),
-                  Text('Group', style: Theme.of(ctx).textTheme.labelLarge),
+                  Text('Section', style: Theme.of(ctx).textTheme.labelLarge),
                   const SizedBox(height: AppSpacing.xs),
                   DropdownButtonFormField<String>(
                     initialValue: tagId,
@@ -818,6 +827,30 @@ class _HostsListState extends State<_HostsList> {
       HostsRepository.instance.watchHosts();
   late final Stream<List<Invite>> _grants = InvitesRepository.instance.watch();
 
+  // Section names by id. Sections live under a family, so they are fetched per
+  // distinct family the parents belong to, once, rather than per card.
+  final _sectionNames = <String, String>{};
+  final _loadedFamilies = <String>{};
+
+  Future<void> _loadSections(Iterable<AppUser> hosts) async {
+    final wanted = <String>{
+      for (final h in hosts)
+        if (h.tagId.isNotEmpty && h.familyId.isNotEmpty) h.familyId,
+    }..removeAll(_loadedFamilies);
+    if (wanted.isEmpty) return;
+    _loadedFamilies.addAll(wanted);
+    for (final fid in wanted) {
+      try {
+        for (final t in await TagsRepository.instance.load(fid)) {
+          _sectionNames[t.id] = t.name;
+        }
+      } catch (_) {
+        // Leave the card showing a placeholder rather than failing the list.
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<List<AppUser>>(
@@ -830,6 +863,7 @@ class _HostsListState extends State<_HostsList> {
           );
         }
         final hosts = snap.data ?? const <AppUser>[];
+        _loadSections(hosts);
         // A granted parent has no account until they first sign in, so the
         // grant itself is listed until then — otherwise granting access looked
         // like it did nothing.
@@ -854,7 +888,7 @@ class _HostsListState extends State<_HostsList> {
                   const SizedBox(height: AppSpacing.sm),
                 ],
                 for (final h in hosts) ...[
-                  _HostCard(host: h),
+                  _HostCard(host: h, sectionName: _sectionNames[h.tagId]),
                   const SizedBox(height: AppSpacing.sm),
                 ],
               ],
@@ -938,8 +972,12 @@ class _PendingGrantCard extends StatelessWidget {
 }
 
 class _HostCard extends StatelessWidget {
-  const _HostCard({required this.host});
+  const _HostCard({required this.host, this.sectionName});
   final AppUser host;
+
+  /// Resolved by the list, which loads each family's sections once rather than
+  /// per card.
+  final String? sectionName;
 
   @override
   Widget build(BuildContext context) {
@@ -981,6 +1019,19 @@ class _HostCard extends StatelessWidget {
                             : AppColors.textMuted,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      host.tagId.isEmpty
+                          ? 'Section: all profiles'
+                          : 'Section: ${sectionName ?? '…'}',
+                      style: TextStyle(
+                        color: host.tagId.isEmpty
+                            ? AppColors.textMuted
+                            : AppColors.primary,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
@@ -1080,7 +1131,7 @@ class _HostCard extends StatelessWidget {
                     const PopupMenuItem(
                         value: 'limit', child: Text('Set device limit')),
                   const PopupMenuItem(
-                      value: 'group', child: Text('Set visible group')),
+                      value: 'group', child: Text('Set visible section')),
                   PopupMenuItem(
                     value: 'suspend',
                     child: Text(host.suspended ? 'Activate' : 'Suspend'),
@@ -1132,7 +1183,7 @@ class _HostCard extends StatelessWidget {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('Visible group'),
+          title: const Text('Visible section'),
           content: SingleChildScrollView(
             child: RadioGroup<String>(
               groupValue: chosen,

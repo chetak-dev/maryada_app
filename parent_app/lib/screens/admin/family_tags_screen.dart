@@ -25,11 +25,11 @@ class FamilyTagsScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text('Tags · $familyName')),
+      appBar: AppBar(title: Text('Sections · $familyName')),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _edit(context, null),
         icon: const Icon(Icons.add_rounded),
-        label: const Text('New tag'),
+        label: const Text('New section'),
       ),
       body: StreamBuilder<List<FamilyTag>>(
         stream: TagsRepository.instance.watch(familyId),
@@ -41,9 +41,9 @@ class FamilyTagsScreen extends StatelessWidget {
           if (tags.isEmpty) {
             return const EmptyState(
               icon: Icons.sell_outlined,
-              title: 'No tags yet',
+              title: 'No sections yet',
               message:
-                  'Create tags like "Class 8" or "Hostel", then guardians can '
+                  'Create sections like "Class 8" or "Hostel", then guardians can '
                   'put them on their profiles and filter the list by group.',
               color: AppColors.primary,
             );
@@ -166,7 +166,7 @@ class _TagRow extends StatelessWidget {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete tag?'),
+        title: const Text('Delete section?'),
         content: Text(
           used == 0
               ? '"${tag.name}" is not on any profile.'
@@ -217,7 +217,7 @@ class _TagDialogState extends State<_TagDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text(widget.existing == null ? 'New tag' : 'Rename tag'),
+      title: Text(widget.existing == null ? 'New section' : 'Rename section'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -227,7 +227,7 @@ class _TagDialogState extends State<_TagDialog> {
             autofocus: true,
             textCapitalization: TextCapitalization.words,
             decoration: const InputDecoration(
-              labelText: 'Tag name',
+              labelText: 'Section name',
               hintText: 'Class 8',
             ),
           ),

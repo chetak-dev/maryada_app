@@ -21,6 +21,16 @@ class HostsRepository {
               a.email.toLowerCase().compareTo(b.email.toLowerCase())));
   }
 
+  /// One parent account, live. The detail screen edits several settings in a
+  /// row, and a snapshot passed in by the caller goes stale the moment the
+  /// first one is saved.
+  Stream<AppUser?> watchHost(String uid) {
+    return _col
+        .doc(uid)
+        .snapshots()
+        .map((d) => d.exists ? AppUser.fromMap(d.id, d.data()!) : null);
+  }
+
   Future<void> setMaxChildren(String uid, int max) {
     return _col.doc(uid).set({'maxChildren': max}, SetOptions(merge: true));
   }
