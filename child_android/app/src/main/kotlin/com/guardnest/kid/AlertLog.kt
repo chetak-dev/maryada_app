@@ -19,6 +19,19 @@ object AlertLog {
     private val lock = Any()
     private const val THROTTLE_MS = 60_000L
 
+    /**
+     * Alert kinds and categories the site admin has silenced
+     * (`appConfig/alertPolicy`). Muting is about what a parent is TOLD, never
+     * about what a device enforces, so nothing here touches blocking. Filtering
+     * on the device rather than in the app means a silenced event costs no
+     * write and no storage at all.
+     */
+    @Volatile
+    var mutedTypes: Set<String> = emptySet()
+
+    @Volatile
+    var mutedCategories: Set<String> = emptySet()
+
     fun log(
         ctx: Context,
         type: String,
@@ -26,6 +39,8 @@ object AlertLog {
         throttleKey: String? = null,
         category: String? = null,
     ) {
+        if (type in mutedTypes) return
+        if (category != null && category.lowercase() in mutedCategories) return
         val fid = ChildStore.familyId(ctx) ?: return
         val cid = ChildStore.childId(ctx) ?: return
         if (throttleKey != null) {

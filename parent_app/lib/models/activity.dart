@@ -44,6 +44,21 @@ String timeAgo(DateTime at) {
 }
 
 extension AlertTypeUi on AlertType {
+  /// The string the child agent writes, and the key the alert policy mutes by.
+  /// Must match the ids parsed in [alertTypeFromId] and the types raised in the
+  /// Kotlin agent.
+  String get id => switch (this) {
+    AlertType.blockedWebsite => 'blockedWebsite',
+    AlertType.unsafeMessage => 'unsafeMessage',
+    AlertType.unsafeVideo => 'unsafeVideo',
+    AlertType.unsafeSearch => 'unsafeSearch',
+    AlertType.tamper => 'tamper',
+    AlertType.appInstalled => 'appInstalled',
+    AlertType.vpnActive => 'vpnActive',
+    AlertType.deviceSilent => 'deviceSilent',
+    AlertType.unknown => 'unknown',
+  };
+
   String get label => switch (this) {
     AlertType.blockedWebsite => 'Blocked website',
     AlertType.unsafeMessage => 'Unsafe message',

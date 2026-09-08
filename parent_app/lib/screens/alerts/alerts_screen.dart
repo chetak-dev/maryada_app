@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../data/alert_policy_repository.dart';
 import '../../data/alerts_repository.dart';
 import '../../data/db.dart';
 import '../../data/family_repository.dart';
@@ -52,6 +53,8 @@ class _LiveAlerts extends StatefulWidget {
 class _LiveAlertsState extends State<_LiveAlerts> {
   late final Stream<String> _family =
       FamilyRepository.instance.watchMyFamilyId(widget.uid);
+  late final Stream<AlertPolicy> _policy =
+      AlertPolicyRepository.instance.watch();
 
   String _forFamily = '';
   Stream<List<Child>>? _kids;
@@ -94,31 +97,44 @@ class _LiveAlertsState extends State<_LiveAlerts> {
                 if (!snap.hasData) {
                   return const Center(child: CircularProgressIndicator());
                 }
-                // Tamper is deliberately absent: the parent asked not to be
-                // told every time a protection is toggled. It still reaches
-                // them through the profile and device screens.
-                //
-                // The feed is family-wide, so it is cut to the profiles this
-                // guardian may see. Without that a scoped parent still got an
-                // alert for every other child, merely without their name.
-                final relevant = (snap.data ?? const <Alert>[])
-                    .where((a) =>
-                        a.type != AlertType.unknown &&
-                        a.type != AlertType.tamper &&
-                        names.containsKey(a.childId))
-                    .toList();
-                // A device that has stopped reporting cannot say so itself, so
-                // the one failure that hides every other one is the one nobody
-                // was told about. Worked out here, from the roster, and put at
-                // the top because it outranks anything the feed can carry.
-                final feed = [
-                  ...silentDeviceAlerts(kidSnap.data ?? const <Child>[]),
-                  ...relevant,
-                ];
-                if (feed.isEmpty) return _EmptyAlerts();
-                return _AlertFeed(
-                  alerts: feed,
-                  nameFor: (id) => names[id] ?? 'Device',
+                return StreamBuilder<AlertPolicy>(
+                  stream: _policy,
+                  // Nothing muted until the policy arrives: a feed that starts
+                  // empty and fills in reads as broken.
+                  initialData: const AlertPolicy(),
+                  builder: (context, polSnap) {
+                    final policy = polSnap.data ?? const AlertPolicy();
+                    // Tamper is deliberately absent: the parent asked not to be
+                    // told every time a protection is toggled. It still reaches
+                    // them through the profile and device screens.
+                    //
+                    // The feed is family-wide, so it is cut to the profiles this
+                    // guardian may see. Without that a scoped parent still got
+                    // an alert for every other child, merely without their name.
+                    final relevant = (snap.data ?? const <Alert>[])
+                        .where((a) =>
+                            a.type != AlertType.unknown &&
+                            a.type != AlertType.tamper &&
+                            names.containsKey(a.childId) &&
+                            policy.allows(a.type, a.category))
+                        .toList();
+                    // A device that has stopped reporting cannot say so itself,
+                    // so the one failure that hides every other one is the one
+                    // nobody was told about. Worked out here, from the roster,
+                    // and put at the top because it outranks anything the feed
+                    // can carry.
+                    final feed = [
+                      if (!policy.isTypeMuted(AlertType.deviceSilent))
+                        ...silentDeviceAlerts(
+                            kidSnap.data ?? const <Child>[]),
+                      ...relevant,
+                    ];
+                    if (feed.isEmpty) return _EmptyAlerts();
+                    return _AlertFeed(
+                      alerts: feed,
+                      nameFor: (id) => names[id] ?? 'Device',
+                    );
+                  },
                 );
               },
             );

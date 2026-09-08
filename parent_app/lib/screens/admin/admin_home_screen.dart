@@ -19,6 +19,7 @@ import '../../widgets/typed_danger_dialog.dart';
 import '../../data/retention_service.dart';
 import '../publish_update/publish_update_screen.dart';
 import 'clear_data_screen.dart';
+import 'alert_policy_screen.dart';
 import 'allowed_domains_screen.dart';
 import 'content_keywords_screen.dart';
 import 'family_tags_screen.dart';
@@ -486,6 +487,14 @@ class _AdminToolsPage extends StatelessWidget {
                   title: 'Browser & filtering',
                   subtitle: 'Categories, browsers, incognito',
                   screen: const WebPolicyScreen(),
+                ),
+                const Divider(height: 1, indent: 56),
+                _tile(
+                  context,
+                  icon: Icons.notifications_active_outlined,
+                  title: 'Alerts',
+                  subtitle: 'Which events are worth telling a parent about',
+                  screen: const AlertPolicyScreen(),
                 ),
               ],
             ),

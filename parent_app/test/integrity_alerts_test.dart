@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:guardnest_parent/data/alert_policy_repository.dart';
 import 'package:guardnest_parent/models/activity.dart';
 import 'package:guardnest_parent/models/child.dart';
 
@@ -90,6 +91,56 @@ void main() {
         silentDeviceAlerts(kids, now: now).map((a) => a.childId),
         ['a', 'c'],
       );
+    });
+  });
+  group('alert policy', () {
+    test('nothing is muted by default', () {
+      const p = AlertPolicy();
+      expect(p.allows(AlertType.unsafeMessage, 'social'), isTrue);
+      expect(p.allows(AlertType.blockedWebsite, ''), isTrue);
+    });
+
+    // Stored as what is muted, not what is on, so a type added in a later
+    // release is heard by default instead of silently suppressed.
+    test('an unknown key in the stored policy mutes nothing else', () {
+      final p = AlertPolicy.fromMap({
+        'mutedTypes': ['somethingRemoved'],
+      });
+      expect(p.allows(AlertType.blockedWebsite, ''), isTrue);
+      expect(p.allows(AlertType.unsafeMessage, ''), isTrue);
+    });
+
+    test('a muted type is silenced whatever its category', () {
+      final p = AlertPolicy.fromMap({
+        'mutedTypes': ['unsafeMessage'],
+      });
+      expect(p.allows(AlertType.unsafeMessage, ''), isFalse);
+      expect(p.allows(AlertType.unsafeMessage, 'adult'), isFalse);
+      expect(p.allows(AlertType.blockedWebsite, ''), isTrue);
+    });
+
+    // The case this was built for: a category worth blocking but not worth
+    // reading about. Blocking is untouched; only the telling stops.
+    test('a muted category is silenced whatever the type', () {
+      final p = AlertPolicy.fromMap({
+        'mutedCategories': ['social'],
+      });
+      expect(p.allows(AlertType.blockedWebsite, 'social'), isFalse);
+      expect(p.allows(AlertType.unsafeSearch, 'social'), isFalse);
+      expect(p.allows(AlertType.blockedWebsite, 'adult'), isTrue);
+      expect(p.allows(AlertType.blockedWebsite, ''), isTrue);
+    });
+
+    test('category matching ignores case', () {
+      final p = AlertPolicy.fromMap({
+        'mutedCategories': ['Social'],
+      });
+      expect(p.allows(AlertType.blockedWebsite, 'SOCIAL'), isFalse);
+    });
+
+    test('the ids written back are the ones the agent reads', () {
+      final p = AlertPolicy(mutedTypes: {AlertType.deviceSilent.id});
+      expect(p.toMap()['mutedTypes'], ['deviceSilent']);
     });
   });
 }
