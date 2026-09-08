@@ -32,4 +32,37 @@ class ReportingCadence {
     if (ms >= ceiling.inMilliseconds) return ceiling;
     return Duration(milliseconds: ms.round());
   }
+
+  /// How many calls and messages each device keeps in the cloud.
+  ///
+  /// These are NOT a write-count question: the whole feed is one document and
+  /// one write however long the array is. What scales is EGRESS. A report
+  /// replaces the entire array, and every guardian watching that document
+  /// re-reads all of it, so a longer history multiplies bandwidth by the number
+  /// of devices and the number of people looking — against a free tier that
+  /// allows 10 GiB a month for the whole project.
+  ///
+  /// So the depth of history is a shared allowance, exactly like the heartbeat:
+  /// a small household keeps months, and a large one keeps what it can afford
+  /// without anybody having to tune it.
+  static const callEntryBudget = 6500;
+  static const callFloor = 150;
+  static const callCeiling = 500;
+
+  /// Messages carry their body, so they cost roughly twice a call each.
+  static const smsEntryBudget = 4000;
+  static const smsFloor = 100;
+  static const smsCeiling = 300;
+
+  static int _share(int budget, int childCount, int floorAt, int ceilingAt) {
+    if (childCount <= 0) return floorAt;
+    final share = budget ~/ childCount;
+    return share.clamp(floorAt, ceilingAt);
+  }
+
+  static int callHistoryCap(int childCount) =>
+      _share(callEntryBudget, childCount, callFloor, callCeiling);
+
+  static int smsHistoryCap(int childCount) =>
+      _share(smsEntryBudget, childCount, smsFloor, smsCeiling);
 }

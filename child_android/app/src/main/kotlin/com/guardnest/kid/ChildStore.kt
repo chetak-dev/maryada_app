@@ -60,6 +60,10 @@ object ChildStore {
     // agreed cadence instead of falling back to the default for a cycle.
     private const val KEY_HEARTBEAT_MS = "heartbeatMs"
 
+    /** Call and message history depth, published by the parent. */
+    private const val KEY_CALL_HISTORY_MAX = "callHistoryMax"
+    private const val KEY_SMS_HISTORY_MAX = "smsHistoryMax"
+
     // A place the child has arrived at but not yet stayed long enough for it to
     // count as a visit.
     private const val KEY_PENDING_LAT = "pendingLat"
@@ -163,6 +167,21 @@ object ChildStore {
 
     fun setHeartbeatMs(ctx: Context, ms: Long) {
         prefs(ctx).edit().putLong(KEY_HEARTBEAT_MS, ms).apply()
+    }
+
+    /** History depth published by the parent, kept across restarts. */
+    fun callHistoryMax(ctx: Context, fallback: Int): Int =
+        prefs(ctx).getInt(KEY_CALL_HISTORY_MAX, fallback)
+
+    fun setCallHistoryMax(ctx: Context, value: Int) {
+        prefs(ctx).edit().putInt(KEY_CALL_HISTORY_MAX, value).apply()
+    }
+
+    fun smsHistoryMax(ctx: Context, fallback: Int): Int =
+        prefs(ctx).getInt(KEY_SMS_HISTORY_MAX, fallback)
+
+    fun setSmsHistoryMax(ctx: Context, value: Int) {
+        prefs(ctx).edit().putInt(KEY_SMS_HISTORY_MAX, value).apply()
     }
 
     /** Candidate place awaiting a dwell, or null when the child is settled. */

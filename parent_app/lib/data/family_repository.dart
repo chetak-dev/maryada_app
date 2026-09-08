@@ -267,11 +267,12 @@ class FamilyRepository {
     );
   }
 
-  /// Republishes the heartbeat cadence for [familyId] from its current profile
-  /// count. Devices read this and slow down as the family grows, so the free
-  /// tier's daily write allowance is shared rather than raced for.
+  /// Republishes the reporting budget for [familyId] from its current profile
+  /// count: how often devices speak, and how much call and message history they
+  /// keep. Devices read this and pull back as the family grows, so the free
+  /// tier's allowances are shared rather than raced for.
   ///
-  /// Safe to call often: it only writes when the interval actually changes.
+  /// Safe to call often: it only writes when something actually changes.
   Future<void> syncReportingCadence(String familyId) async {
     if (familyId.isEmpty) return;
     final doc =
@@ -279,11 +280,16 @@ class FamilyRepository {
     try {
       final kids = await Db.children(familyId).count().get();
       final count = kids.count ?? 0;
-      final wanted = ReportingCadence.forChildCount(count).inMilliseconds;
+      final wanted = {
+        'heartbeatMs': ReportingCadence.forChildCount(count).inMilliseconds,
+        'callHistoryCap': ReportingCadence.callHistoryCap(count),
+        'smsHistoryCap': ReportingCadence.smsHistoryCap(count),
+      };
       final current = await doc.get();
-      if (current.data()?['heartbeatMs'] == wanted) return;
+      final data = current.data();
+      if (wanted.entries.every((e) => data?[e.key] == e.value)) return;
       await doc.set({
-        'heartbeatMs': wanted,
+        ...wanted,
         'childCount': count,
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));

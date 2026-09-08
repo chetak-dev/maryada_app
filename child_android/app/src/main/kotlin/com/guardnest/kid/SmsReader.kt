@@ -11,7 +11,8 @@ import android.provider.Telephony
  */
 object SmsReader {
 
-    private const val MAX = 100
+    /** Used until the parent publishes a share for this family's size. */
+    const val DEFAULT_MAX = 100
 
     data class SmsEntry(
         val address: String,
@@ -25,7 +26,7 @@ object SmsReader {
             PackageManager.PERMISSION_GRANTED
 
     /** Returns the most recent messages (newest first), or null without access. */
-    fun recent(ctx: Context): List<SmsEntry>? {
+    fun recent(ctx: Context, max: Int = DEFAULT_MAX): List<SmsEntry>? {
         if (!hasAccess(ctx)) return null
         val projection = arrayOf(
             Telephony.Sms.ADDRESS,
@@ -46,7 +47,7 @@ object SmsReader {
                 val iBody = c.getColumnIndex(Telephony.Sms.BODY)
                 val iType = c.getColumnIndex(Telephony.Sms.TYPE)
                 val iDate = c.getColumnIndex(Telephony.Sms.DATE)
-                while (c.moveToNext() && out.size < MAX) {
+                while (c.moveToNext() && out.size < max) {
                     val address = c.getString(iAddr)?.takeIf { it.isNotBlank() } ?: "Unknown"
                     val body = c.getString(iBody) ?: ""
                     out.add(

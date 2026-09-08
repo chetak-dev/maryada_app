@@ -11,7 +11,8 @@ import android.provider.CallLog
  */
 object CallLogReporter {
 
-    private const val MAX = 100
+    /** Used until the parent publishes a share for this family's size. */
+    const val DEFAULT_MAX = 150
 
     data class CallEntry(
         val number: String,
@@ -26,7 +27,7 @@ object CallLogReporter {
             PackageManager.PERMISSION_GRANTED
 
     /** Returns the most recent calls (newest first), or null without permission. */
-    fun recent(ctx: Context): List<CallEntry>? {
+    fun recent(ctx: Context, max: Int = DEFAULT_MAX): List<CallEntry>? {
         if (!hasAccess(ctx)) return null
         val projection = arrayOf(
             CallLog.Calls.NUMBER,
@@ -49,7 +50,7 @@ object CallLogReporter {
                 val iType = c.getColumnIndex(CallLog.Calls.TYPE)
                 val iDate = c.getColumnIndex(CallLog.Calls.DATE)
                 val iDur = c.getColumnIndex(CallLog.Calls.DURATION)
-                while (c.moveToNext() && out.size < MAX) {
+                while (c.moveToNext() && out.size < max) {
                     val number = c.getString(iNumber)?.takeIf { it.isNotBlank() } ?: "Unknown"
                     val name = c.getString(iName)?.takeIf { it.isNotBlank() }
                     out.add(
