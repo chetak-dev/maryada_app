@@ -277,10 +277,8 @@ class MainActivity : Activity() {
         } else {
             body.addView(buildStatusCard())
             if (ChildStore.isPaired(this)) {
-                buildUsageCard()?.let {
-                    body.addView(gap(dp(14)))
-                    body.addView(it)
-                }
+                body.addView(gap(dp(14)))
+                body.addView(buildBankingHelpCard())
             }
             body.addView(gap(dp(14)))
             body.addView(buildPairingCard())
@@ -500,21 +498,6 @@ class MainActivity : Activity() {
             hasNotificationAccess()
         ) { grantNotificationAccess() })
 
-        // This ROM stops background apps unless they are allow-listed by hand,
-        // and there is no way to read back whether it was done — so it is shown
-        // as a step to take, never as a tick.
-        if (AccessibilityGuard.needsAutoStartAllowance()) {
-            col.addView(gap(dp(10)))
-            col.addView(permissionRow(
-                "\u267B\uFE0F", "Allow auto-start",
-                granted = false,
-            ) {
-                if (!AccessibilityGuard.openAutoStartSettings(this)) {
-                    toast("Open Settings \u2192 Battery \u2192 Auto-start and allow Maryada.")
-                }
-            })
-        }
-
         col.addView(gap(dp(16)))
         col.addView(TextView(this).apply {
             text = "Required items must be on before you can continue."
@@ -709,6 +692,10 @@ class MainActivity : Activity() {
 
     private fun buildStatusCard(): View {
         statusCard = card()
+        // The headline card on the screen: a tinted, outlined panel rather than
+        // a plain white one, so "Protected" reads at a glance.
+        statusCard.setPadding(dp(20), dp(22), dp(20), dp(22))
+        statusCard.elevation = dp(6).toFloat()
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -716,9 +703,9 @@ class MainActivity : Activity() {
         }
         statusBadge = TextView(this).apply {
             text = "•"
-            textSize = 24f
+            textSize = 28f
             gravity = Gravity.CENTER
-            val s = dp(56)
+            val s = dp(64)
             layoutParams = LinearLayout.LayoutParams(s, s)
             background = circle(dk("#ECEBFB", "#2A2540"))
             setTextColor(cPrimary)
@@ -727,19 +714,19 @@ class MainActivity : Activity() {
 
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), 0, 0, 0)
+            setPadding(dp(16), 0, 0, 0)
         }
         statusTitle = TextView(this).apply {
             text = "Checking status…"
-            textSize = 20f
+            textSize = 23f
             setTextColor(cInk)
             typeface = Typeface.DEFAULT_BOLD
         }
         statusSubtitle = TextView(this).apply {
             text = ""
-            textSize = 13f
+            textSize = 13.5f
             setTextColor(cMuted)
-            setPadding(0, dp(2), 0, 0)
+            setPadding(0, dp(3), 0, 0)
         }
         texts.addView(statusTitle)
         texts.addView(statusSubtitle)
@@ -747,96 +734,6 @@ class MainActivity : Activity() {
 
         statusCard.addView(row)
         return statusCard
-    }
-
-    /**
-     * Today's screen time for this device: a big total plus a short list of the
-     * most-used apps with a proportional bar. Returns null when usage access
-     * isn't granted or there's nothing to show yet.
-     */
-    private fun buildUsageCard(): View? {
-        val (total, apps) = UsageReporter.today(this) ?: return null
-        if (apps.isEmpty()) return null
-
-        val c = card()
-        c.addView(TextView(this).apply {
-            text = "Screen time today"
-            textSize = 16f
-            setTextColor(cInk)
-            typeface = Typeface.DEFAULT_BOLD
-        })
-        c.addView(TextView(this).apply {
-            text = fmtDuration(total)
-            textSize = 26f
-            setTextColor(cPrimary)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(2), 0, dp(12))
-        })
-
-        val maxMin = (apps.maxOfOrNull { it.minutes } ?: 1).coerceAtLeast(1)
-        for (app in apps) c.addView(buildUsageRow(app.label, app.minutes, maxMin))
-        return c
-    }
-
-    /** One app row: name, its time, and a proportional progress bar. */
-    private fun buildUsageRow(label: String, minutes: Int, maxMin: Int): View {
-        val wrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(7), 0, dp(7))
-        }
-
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(TextView(this).apply {
-            text = label
-            textSize = 14f
-            setTextColor(cInk)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        top.addView(TextView(this).apply {
-            text = fmtDuration(minutes)
-            textSize = 13f
-            setTextColor(cMuted)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(8), 0, 0, 0)
-        })
-        wrap.addView(top)
-
-        val filled = minutes.coerceAtLeast(0)
-        val rest = (maxMin - filled).coerceAtLeast(0)
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = rounded(dk("#ECEBFB", "#2A2540"), dp(4), Color.TRANSPARENT, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(6)
-            ).apply { topMargin = dp(6) }
-        }
-        bar.addView(View(this).apply {
-            background = rounded(cPrimary, dp(4), Color.TRANSPARENT, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT,
-                filled.toFloat().coerceAtLeast(0.001f)
-            )
-        })
-        if (rest > 0) bar.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, rest.toFloat()
-            )
-        })
-        wrap.addView(bar)
-        return wrap
-    }
-
-    /** "45m", "1h", "2h 15m". */
-    private fun fmtDuration(minutes: Int): String {
-        if (minutes < 60) return "${minutes}m"
-        val h = minutes / 60
-        val m = minutes % 60
-        return if (m == 0) "${h}h" else "${h}h ${m}m"
     }
 
     private fun buildPairingCard(): View {
@@ -937,6 +834,76 @@ class MainActivity : Activity() {
     }
 
     /**
+     * Steps for running a banking or UPI app.
+     *
+     * Every newly paired child asked how to do this. Spelling it out on the
+     * home page answers it once, and the button that starts the flow sits at
+     * the end of the steps that explain it.
+     */
+    private fun buildBankingHelpCard(): View {
+        val col = card()
+
+        col.addView(TextView(this).apply {
+            text = "\uD83C\uDFE6  Using a banking or UPI app"
+            textSize = 16f
+            setTextColor(cInk)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        col.addView(gap(dp(4)))
+        col.addView(TextView(this).apply {
+            text = "Banking apps refuse to open while App blocking is on. " +
+                "Follow these steps \u2014 you do not need to ask anyone."
+            textSize = 13.5f
+            setTextColor(cMuted)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        col.addView(gap(dp(14)))
+
+        val steps = listOf(
+            "Tap the button below.",
+            "Confirm \u201CTurn off\u201D. App blocking switches off.",
+            "Only your allowed apps open now \u2014 everything else stays locked. " +
+                "That is normal.",
+            "Finish your banking work.",
+            "Come back here and switch \u201CApp blocking\u201D back on.",
+            "Your apps all work again, and your parent is told protection is back.",
+        )
+        steps.forEachIndexed { i, text ->
+            if (i > 0) col.addView(gap(dp(10)))
+            col.addView(buildStepRow(i + 1, text))
+        }
+
+        col.addView(gap(dp(16)))
+        col.addView(filledButton("Request temporary access") { onTemporaryAccess() })
+        return col
+    }
+
+    /** One numbered step: a filled circle and its instruction. */
+    private fun buildStepRow(number: Int, text: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            addView(TextView(this@MainActivity).apply {
+                this.text = "$number"
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = rounded(cPrimary, dp(100), Color.TRANSPARENT, 0)
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+            })
+            addView(TextView(this@MainActivity).apply {
+                this.text = text
+                textSize = 13.5f
+                setTextColor(cInk)
+                setLineSpacing(dp(3).toFloat(), 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply { marginStart = dp(10) }
+            })
+        }
+
+    /**
      * Confirms, then turns off the accessibility service — the one protection
      * banking apps refuse to run alongside — while keeping device admin so the
      * app still can't be uninstalled. The device drops into banking mode
@@ -1004,8 +971,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The tucked-away options: Temporary Access (banking) and uninstalling —
-     * neither belongs on the front screen.
+     * The tucked-away options: updating and uninstalling — neither belongs on
+     * the front screen. Temporary access lives on the banking card instead,
+     * where the steps explaining it are.
      */
     private fun showMoreMenu() {
         if (!ChildStore.isPaired(this)) {
@@ -1032,13 +1000,6 @@ class MainActivity : Activity() {
                 bottomMargin = dp(14)
             }
         })
-        sheet.addView(
-            sheetRow("\uD83C\uDFE6", "Request Temporary Access",
-                "Turn monitoring off for a banking app") {
-                dialog.dismiss()
-                onTemporaryAccess()
-            }
-        )
         sheet.addView(
             sheetRow("\u2B07\uFE0F", "Check for update",
                 "Install the newest version your parent published") {
@@ -1306,9 +1267,14 @@ class MainActivity : Activity() {
     private fun setStatus(badge: String, tint: Int, bg: Int, title: String, sub: String) {
         statusBadge.text = badge
         statusBadge.setTextColor(tint)
-        statusBadge.background = circle(bg)
+        // Card-coloured, not [bg] — the card itself is tinted now, so a badge
+        // in the same shade would disappear into it.
+        statusBadge.background = circle(cCard)
         statusTitle.text = title
         statusSubtitle.text = sub
+        // Tint the whole card in the status colour, so the state is readable
+        // before any of the words are.
+        statusCard.background = rounded(bg, dp(20), tint, dp(2))
     }
 
     /**

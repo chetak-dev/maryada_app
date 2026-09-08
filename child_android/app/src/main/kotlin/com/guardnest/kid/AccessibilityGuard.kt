@@ -96,42 +96,4 @@ object AccessibilityGuard {
             Diag.warn(ctx, "pinAgainstForceStop", e)
         }
     }
-
-    /**
-     * The OEM battery/auto-start screen that has to be allowed by hand, or null
-     * on a ROM that doesn't have one. Every one of these is an OEM-private
-     * activity, so the intent is always tried defensively.
-     */
-    fun autoStartSettings(): android.content.Intent? {
-        val target = when (android.os.Build.MANUFACTURER.lowercase()) {
-            "vivo", "iqoo" -> "com.iqoo.secure" to
-                "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"
-            "oppo", "realme", "oneplus" -> "com.coloros.safecenter" to
-                "com.coloros.safecenter.permission.startup.StartupAppListActivity"
-            "xiaomi", "redmi", "poco" -> "com.miui.securitycenter" to
-                "com.miui.permcenter.autostart.AutoStartManagementActivity"
-            "huawei", "honor" -> "com.huawei.systemmanager" to
-                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
-            "letv" -> "com.letv.android.letvsafe" to
-                "com.letv.android.letvsafe.AutobootManageActivity"
-            else -> return null
-        }
-        return android.content.Intent().setComponent(
-            ComponentName(target.first, target.second)
-        )
-    }
-
-    /** True on a ROM known to need the auto-start allowance. */
-    fun needsAutoStartAllowance(): Boolean = autoStartSettings() != null
-
-    /** Opens that screen, returning false if this ROM names it something else. */
-    fun openAutoStartSettings(ctx: Context): Boolean {
-        val intent = autoStartSettings() ?: return false
-        return try {
-            ctx.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
 }
