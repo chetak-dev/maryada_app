@@ -17,16 +17,58 @@ class AppRuleData {
 
 /// A real installed app reported by a child device.
 class InstalledAppInfo {
+  /// The package a rule is keyed by. When several packages share a display
+  /// name this is the first of them, and [packageNames] holds them all.
   final String packageName;
   final String appName;
 
   /// Names of the children who have this app installed (family view).
   final List<String> owners;
+
+  /// Every package that reported this display name.
+  ///
+  /// Each manufacturer ships its own Calculator, Clock and Weather, so across a
+  /// household of mixed phones one app arrives under half a dozen package ids.
+  /// A parent means "Calculator", not com.miui.calculator, so the row is one
+  /// and a rule set on it is written to all of them.
+  final List<String> packageNames;
+
   const InstalledAppInfo({
     required this.packageName,
     required this.appName,
     this.owners = const [],
+    this.packageNames = const [],
   });
+
+  /// All packages this row governs, never empty.
+  List<String> get allPackages =>
+      packageNames.isEmpty ? [packageName] : packageNames;
+}
+
+/// Collapses apps that share a display name into a single row governing every
+/// one of their packages.
+///
+/// Six rows all reading "Calculator" is not a list a parent can act on, and
+/// blocking one manufacturer's while the rest stay open achieves nothing.
+List<InstalledAppInfo> groupAppsByName(List<InstalledAppInfo> apps) {
+  final byName = <String, List<InstalledAppInfo>>{};
+  for (final a in apps) {
+    (byName[a.appName.toLowerCase()] ??= <InstalledAppInfo>[]).add(a);
+  }
+  final out = <InstalledAppInfo>[];
+  for (final group in byName.values) {
+    final packages = <String>{for (final a in group) ...a.allPackages}.toList()
+      ..sort();
+    final owners = <String>{for (final a in group) ...a.owners}.toList()..sort();
+    out.add(InstalledAppInfo(
+      packageName: packages.first,
+      appName: group.first.appName,
+      owners: owners,
+      packageNames: packages,
+    ));
+  }
+  out.sort((a, b) => a.appName.toLowerCase().compareTo(b.appName.toLowerCase()));
+  return out;
 }
 
 /// Reads/writes family-wide app rules. Firestore:
@@ -119,12 +161,8 @@ class AppRulesRepository {
                 owners: owners[e.key]?.toList() ?? const [],
               ),
             )
-            .toList()
-          ..sort(
-            (a, b) =>
-                a.appName.toLowerCase().compareTo(b.appName.toLowerCase()),
-          );
-    return list;
+            .toList();
+    return groupAppsByName(list);
   }
 
   /// Loads the installed apps reported by a single child device. Empty once

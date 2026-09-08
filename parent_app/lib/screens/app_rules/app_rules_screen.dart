@@ -86,18 +86,29 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
       setState(() {
         _apps = reported
             .map(
-              (a) =>
-                  AppRule.installed(a.packageName, a.appName, owners: a.owners),
+              (a) => AppRule.installed(
+                a.packageName,
+                a.appName,
+                owners: a.owners,
+                packageNames: a.packageNames,
+              ),
             )
             .toList();
         for (final app in _apps) {
-          final r = saved[app.packageName];
+          // A row can govern several packages, and an older build wrote the
+          // rule against whichever one it happened to show. Any of them
+          // carrying a rule means the app is ruled.
+          final r = app.allPackages
+              .map((p) => saved[p])
+              .firstWhere((x) => x != null, orElse: () => null);
           if (r != null) {
             app.blocked = r.blocked;
             app.dailyLimitMinutes = r.dailyLimitMinutes;
             app.bankingAllowed = r.bankingAllowed;
           }
-          final f = family[app.packageName];
+          final f = app.allPackages
+              .map((p) => family[p])
+              .firstWhere((x) => x != null, orElse: () => null);
           if (f != null) {
             app.blockedByFamily = f.blocked;
             app.bankingByFamily = f.bankingAllowed;
@@ -119,15 +130,20 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
   Future<void> _persist(AppRule app, VoidCallback revert) async {
     if (!_live || !_canEdit) return;
     try {
-      await AppRulesRepository.instance.setRule(
-        widget.familyId!,
-        packageName: app.packageName,
-        appName: app.appName,
-        blocked: app.blocked,
-        dailyLimitMinutes: app.dailyLimitMinutes,
-        bankingAllowed: app.bankingAllowed,
-        childId: widget.childId,
-      );
+      // Every package behind this name, or the child would simply open the
+      // manufacturer's build of the app that was left unruled.
+      await Future.wait([
+        for (final pkg in app.allPackages)
+          AppRulesRepository.instance.setRule(
+            widget.familyId!,
+            packageName: pkg,
+            appName: app.appName,
+            blocked: app.blocked,
+            dailyLimitMinutes: app.dailyLimitMinutes,
+            bankingAllowed: app.bankingAllowed,
+            childId: widget.childId,
+          ),
+      ]);
     } catch (e) {
       if (!mounted) return;
       setState(revert);
@@ -494,6 +510,16 @@ class _AppTile extends StatelessWidget {
                     color: AppColors.textPrimaryOf(context),
                   ),
                 ),
+                if (app.packageNames.length > 1)
+                  Text(
+                    'On ${app.packageNames.length} device versions',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppColors.textMuted,
+                      fontSize: 11.5,
+                    ),
+                  ),
                 if (owners != null ||
                     app.effectivelyBlocked ||
                     app.effectivelyBanking) ...[

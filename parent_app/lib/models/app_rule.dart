@@ -17,6 +17,11 @@ class AppRule {
   /// Names of the children who have this app installed (family view only).
   final List<String> owners;
 
+  /// Every package this row governs. One display name can cover several - each
+  /// manufacturer ships its own Calculator - and the rule is written to all of
+  /// them, or blocking one phone's would leave the rest open.
+  final List<String> packageNames;
+
   /// Set on a child's screen when the family-wide rule already blocks / allows
   /// this app. The device blocks when EITHER rule does, so an inherited rule
   /// can't be undone from here — it's shown, not editable.
@@ -31,9 +36,14 @@ class AppRule {
     this.dailyLimitMinutes = 0,
     this.bankingAllowed = false,
     this.owners = const [],
+    this.packageNames = const [],
     this.blockedByFamily = false,
     this.bankingByFamily = false,
   });
+
+  /// All packages this rule governs, never empty.
+  List<String> get allPackages =>
+      packageNames.isEmpty ? [packageName] : packageNames;
 
   /// Builds a rule for a real installed app, deriving a stable accent color
   /// from the package name so each app has a consistent avatar tint.
@@ -41,6 +51,7 @@ class AppRule {
     String packageName,
     String appName, {
     List<String> owners = const [],
+    List<String> packageNames = const [],
   }) {
     const palette = [
       Color(0xFFEF4444),
@@ -58,6 +69,7 @@ class AppRule {
       appName: appName.isEmpty ? packageName : appName,
       color: color,
       owners: owners,
+      packageNames: packageNames,
     );
   }
 
