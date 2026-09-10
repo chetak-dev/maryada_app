@@ -14,64 +14,85 @@ import java.util.zip.GZIPInputStream
  * Real products decide a site's category from a maintained reputation feed —
  * you can't tell a domain's category by inspecting encrypted HTTPS traffic. So
  * this downloads community-maintained per-category domain blocklists, caches
- * them on disk, and holds them in memory. At DNS time [isBlocked] decides a
- * lookup's category live and blocks it if the parent enabled that category.
+ * them on disk, and holds them in memory as [DomainIndex] hash sets. The
+ * accessibility filter asks [categoryOf] for the host in the address bar.
  *
  * Domain-based (not page-content) classification — the only approach that works
- * at the DNS layer without breaking HTTPS.
+ * without breaking HTTPS.
  */
 object CategoryFeed {
 
     private const val TAG = "GuardNestCategoryFeed"
     private const val MAX_AGE_MS = 24L * 60 * 60 * 1000 // refresh daily
 
-    // Hard cap on domains kept per category, to bound memory. Some community
-    // lists (phishing/malware) have hundreds of thousands of entries which
-    // would otherwise exhaust the app heap (OutOfMemoryError).
-    private const val MAX_DOMAINS = 40000
+    // Safety cap per category: 8 bytes a domain, so this is ~6 MB worst case.
+    // The largest lists used here are a few hundred thousand names.
+    private const val MAX_DOMAINS = 800_000
 
-    // Our category ids -> community blocklist (hosts-format) URLs. A category
-    // may combine several lists.
-    private const val BASE =
+    /** A plain or hosts-format list (one domain per line). */
+    private class Plain(val url: String)
+    /** A UT1-style .tar.gz holding a `domains` file. */
+    private class Archive(val url: String)
+
+    private const val BLP =
         "https://raw.githubusercontent.com/blocklistproject/Lists/master"
-    private val FEED_URLS: Map<String, List<String>> = mapOf(
-        "adult" to listOf("$BASE/porn.txt"),
-        "gambling" to listOf("$BASE/gambling.txt"),
-        "drugs" to listOf("$BASE/drugs.txt"),
-        "social" to listOf(
-            "$BASE/facebook.txt",
-            "$BASE/tiktok.txt",
-            "$BASE/twitter.txt",
-        ),
-        "malware" to listOf("$BASE/malware.txt"),
-        "phishing" to listOf("$BASE/phishing.txt"),
-    )
-
-    // Categories sourced from the UT1 (Toulouse) blacklists, distributed as
-    // .tar.gz archives that contain a plain "domains" file.
+    private const val HAGEZI =
+        "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains"
     private const val UT1 = "https://dsi.ut-capitole.fr/blacklists/download"
-    private val ARCHIVE_URLS: Map<String, String> = mapOf(
-        "weapons" to "$UT1/dangerous_material.tar.gz",
-        "violence" to "$UT1/agressif.tar.gz",
+
+    // Our category ids -> sources, all unioned. hagezi's lists are the large,
+    // daily-maintained ones (they carry the betting/exchange sites Indian
+    // children actually meet); the others add breadth and act as a fallback
+    // when one host is unreachable.
+    private val SOURCES: Map<String, List<Any>> = mapOf(
+        "adult" to listOf(Plain("$HAGEZI/nsfw.txt"), Plain("$BLP/porn.txt")),
+        "gambling" to listOf(
+            Plain("$HAGEZI/gambling.txt"),
+            Plain("$BLP/gambling.txt"),
+            Archive("$UT1/gambling.tar.gz"),
+        ),
+        "drugs" to listOf(Plain("$BLP/drugs.txt"), Archive("$UT1/drogue.tar.gz")),
+        "social" to listOf(
+            Plain("$BLP/facebook.txt"),
+            Plain("$BLP/tiktok.txt"),
+            Plain("$BLP/twitter.txt"),
+        ),
+        "malware" to listOf(Plain("$BLP/malware.txt")),
+        "phishing" to listOf(Plain("$BLP/phishing.txt")),
+        "weapons" to listOf(Archive("$UT1/dangerous_material.tar.gz")),
+        "violence" to listOf(Archive("$UT1/agressif.tar.gz")),
     )
 
-    private val allCategories: Set<String> get() = FEED_URLS.keys + ARCHIVE_URLS.keys
+    private val allCategories: Set<String> get() = SOURCES.keys
 
-    @Volatile private var sets: Map<String, Set<String>> = emptyMap()
+    @Volatile private var indexes: Map<String, DomainIndex> = emptyMap()
+    @Volatile private var refreshedAt: Map<String, Long> = emptyMap()
     @Volatile private var refreshing = false
+
+    /** Domains held per category, for the heartbeat's list-health report. */
+    fun sizes(): Map<String, Int> = indexes.mapValues { it.value.size }
+
+    /** When each category's list was last written, epoch millis. */
+    fun refreshedAt(): Map<String, Long> = refreshedAt
 
     /** Loads any cached lists from disk into memory (call on filter start). */
     fun loadCache(ctx: Context) {
-        val loaded = HashMap<String, Set<String>>()
+        val loaded = HashMap<String, DomainIndex>()
+        val stamps = HashMap<String, Long>()
         for (cat in allCategories) {
+            // The pre-index text cache is superseded; free the space.
+            File(ctx.filesDir, "catfeed2_$cat.txt").delete()
             val f = cacheFile(ctx, cat)
-            if (f.exists()) {
-                runCatching { parse(f.readText()) }
-                    .getOrNull()
-                    ?.let { if (it.isNotEmpty()) loaded[cat] = it }
+            val idx = DomainIndex.readFrom(f) ?: continue
+            if (idx.size > 0) {
+                loaded[cat] = idx
+                stamps[cat] = f.lastModified()
             }
         }
-        if (loaded.isNotEmpty()) sets = loaded
+        if (loaded.isNotEmpty()) {
+            indexes = loaded
+            refreshedAt = stamps
+        }
     }
 
     /**
@@ -84,30 +105,29 @@ object CategoryFeed {
         refreshing = true
         Thread {
             try {
-                val current = HashMap(sets)
+                val current = HashMap(indexes)
+                val stamps = HashMap(refreshedAt)
                 for (cat in wanted) {
                     val f = cacheFile(ctx, cat)
                     val fresh = f.exists() &&
                         System.currentTimeMillis() - f.lastModified() < MAX_AGE_MS
                     if (fresh && current.containsKey(cat)) continue
-                    // Parse straight into a bounded set (never hold the whole
-                    // multi-MB text of several lists at once).
-                    val set = HashSet<String>()
-                    if (FEED_URLS.containsKey(cat)) {
-                        for (url in FEED_URLS[cat]!!) {
-                            if (set.size >= MAX_DOMAINS) break
-                            downloadInto(url, set)
+                    val builder = DomainIndex.Builder(MAX_DOMAINS)
+                    for (src in SOURCES[cat] ?: emptyList()) {
+                        if (builder.isFull) break
+                        when (src) {
+                            is Plain -> downloadInto(src.url, builder)
+                            is Archive -> downloadArchiveInto(src.url, builder)
                         }
-                    } else {
-                        downloadArchiveInto(ARCHIVE_URLS[cat] ?: continue, set)
                     }
-                    if (set.isNotEmpty()) {
-                        // Cache the deduped, bounded list (not the raw file), so
-                        // reloads on start stay small and fast.
-                        runCatching { f.writeText(set.joinToString("\n")) }
-                        current[cat] = set
-                        sets = HashMap(current) // publish incrementally
-                        Log.i(TAG, "category '$cat' loaded: ${set.size} domains")
+                    val idx = builder.build()
+                    if (idx.size > 0) {
+                        runCatching { idx.writeTo(f) }
+                        current[cat] = idx
+                        stamps[cat] = System.currentTimeMillis()
+                        indexes = HashMap(current) // publish incrementally
+                        refreshedAt = HashMap(stamps)
+                        Log.i(TAG, "category '$cat' loaded: ${idx.size} domains")
                     } else if (!current.containsKey(cat)) {
                         // Nothing downloaded and nothing cached: this category is
                         // effectively NOT being enforced. Surface it rather than
@@ -136,10 +156,10 @@ object CategoryFeed {
     /** The first [enabled] category [host] falls in, or null if none match. */
     fun categoryOf(host: String, enabled: Set<String>): String? {
         if (enabled.isEmpty()) return null
-        val s = sets
+        val s = indexes
         for (cat in enabled) {
-            val set = s[cat] ?: continue
-            if (suffixMatch(host, set)) return cat
+            val idx = s[cat] ?: continue
+            if (idx.containsSuffix(host)) return cat
         }
         return null
     }
@@ -147,34 +167,25 @@ object CategoryFeed {
     /** Like [categoryOf] but across every downloaded list — used only to tag a
      *  block that already happened, never to decide blocking. */
     fun categoryOfAny(host: String): String? {
-        for ((cat, set) in sets) {
-            if (suffixMatch(host, set)) return cat
+        for ((cat, idx) in indexes) {
+            if (idx.containsSuffix(host)) return cat
         }
         return null
     }
 
-    private fun suffixMatch(host: String, set: Set<String>): Boolean {
-        var h = host
-        while (true) {
-            if (set.contains(h)) return true
-            val dot = h.indexOf('.')
-            if (dot < 0) return false
-            h = h.substring(dot + 1)
-        }
-    }
-
     private fun cacheFile(ctx: Context, cat: String) =
-        File(ctx.filesDir, "catfeed2_$cat.txt")
+        File(ctx.filesDir, "catfeed3_$cat.bin")
 
     /** Streams a hosts-format list straight into [out], stopping at the cap,
      *  so a multi-MB list never sits in memory as one string. */
-    private fun downloadInto(url: String, out: MutableSet<String>) {
+    private fun downloadInto(url: String, out: DomainIndex.Builder) {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
-                readTimeout = 20000
+                readTimeout = 30000
                 requestMethod = "GET"
+                instanceFollowRedirects = true
             }
             if (conn.responseCode != 200) return
             conn.inputStream.bufferedReader().use { reader ->
@@ -190,7 +201,7 @@ object CategoryFeed {
         }
     }
 
-    private fun downloadArchiveInto(url: String, out: MutableSet<String>) {
+    private fun downloadArchiveInto(url: String, out: DomainIndex.Builder) {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -215,7 +226,7 @@ object CategoryFeed {
      * Gunzips a .tar.gz stream and parses every "domains" file it contains (UT1
      * blacklists store one domain per line in a file named `.../domains`).
      */
-    private fun extractTarGzDomains(gz: InputStream, out: MutableSet<String>) {
+    private fun extractTarGzDomains(gz: InputStream, out: DomainIndex.Builder) {
         try {
             GZIPInputStream(gz).use { input ->
                 val header = ByteArray(512)
@@ -228,7 +239,7 @@ object CategoryFeed {
                     if (name.endsWith("/domains") || name == "domains") {
                         val data = ByteArray(size)
                         if (!readFully(input, data, size)) break
-                        parseInto(String(data, Charsets.UTF_8), out)
+                        parseLines(String(data, Charsets.UTF_8).lineSequence(), out)
                         val pad = padded - size
                         if (pad > 0) skipFully(input, pad)
                     } else if (padded > 0) {
@@ -272,32 +283,24 @@ object CategoryFeed {
         return if (s.isEmpty()) 0 else s.toIntOrNull(8) ?: 0
     }
 
-    /** Parses a hosts-format or plain domain list into a set of base domains. */
-    private fun parse(text: String): Set<String> {
-        val out = HashSet<String>()
-        parseInto(text, out)
-        return out
-    }
-
     /**
-     * Appends domains from [text] into [out], line by line, capped at
-     * [MAX_DOMAINS]. Allocation-light (no per-line regex) so huge lists don't
-     * exhaust the heap.
+     * Feeds domains from hosts-format or plain lines into [out], stopping at
+     * the cap. Allocation-light (no per-line regex) so huge lists stay cheap.
      */
-    private fun parseInto(text: String, out: MutableSet<String>) =
-        parseLines(text.lineSequence(), out)
-
-    private fun parseLines(lines: Sequence<String>, out: MutableSet<String>) {
+    internal fun parseLines(lines: Sequence<String>, out: DomainIndex.Builder) {
         for (raw in lines) {
-            if (out.size >= MAX_DOMAINS) return
+            if (out.isFull) return
             var line = raw.trim()
-            if (line.isEmpty() || line[0] == '#') continue
+            if (line.isEmpty() || line[0] == '#' || line[0] == '!') continue
+            // Trailing comment first, or "0.0.0.0 host # note" yields "note".
+            val hash = line.indexOf('#')
+            if (hash >= 0) line = line.substring(0, hash).trim()
             // Hosts format "0.0.0.0 domain.com": take the last token (no regex).
             val ws = line.lastIndexOfAny(charArrayOf(' ', '\t'))
             if (ws >= 0) line = line.substring(ws + 1)
-            val hash = line.indexOf('#')
-            if (hash >= 0) line = line.substring(0, hash)
             line = line.trim().lowercase()
+            // Wildcard-style lists write "*.example.com" for the same thing.
+            if (line.startsWith("*.")) line = line.substring(2)
             if (line.startsWith("www.")) line = line.substring(4)
             if (line.isEmpty() || !line.contains('.') ||
                 line == "localhost" || line == "0.0.0.0"

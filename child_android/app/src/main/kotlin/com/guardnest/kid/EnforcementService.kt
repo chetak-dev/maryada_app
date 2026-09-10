@@ -526,6 +526,12 @@ class EnforcementService : Service() {
         record["deviceModel"] = "${Build.MANUFACTURER} ${Build.MODEL}"
         val displayName = ChildStore.deviceName(this)
         if (displayName.isNotEmpty()) record["displayName"] = displayName
+        // How much of each category list this device actually holds. A list
+        // that never downloaded used to look exactly like one that did.
+        record["filterLists"] = CategoryFeed.sizes()
+        CategoryFeed.refreshedAt().values.maxOrNull()?.let {
+            record["filterListsAt"] = Date(it)
+        }
         return uid to record
     }
 

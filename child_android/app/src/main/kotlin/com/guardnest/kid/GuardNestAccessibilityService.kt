@@ -1573,7 +1573,17 @@ class GuardNestAccessibilityService : AccessibilityService() {
         val vouched = ContentFilter.isAllowedDomain(host)
         val brandHit = if (vouched) null else ContentFilter.matchHost(host)
         val filterReason = WebFilter.reasonFor(host)
-        if (!youtubeWeb && filterReason == null && brandHit == null) return
+        if (!youtubeWeb && filterReason == null && brandHit == null) {
+            // Every local list passed. A family-safe resolver knows far more
+            // adult sites than the lists ever will, so ask it too (cached,
+            // off-thread); a refusal blocks the page like any other hit.
+            if (!vouched && !WebFilter.isSearchEngine(host)) {
+                FamilyDnsCheck.check(host, { ytHandler.post(it) }) {
+                    blockByFamilyDns(host)
+                }
+            }
+            return
+        }
         // Show the block page (it bounces off the unsafe page first).
         showBlockPage(
             host,
@@ -1603,6 +1613,25 @@ class GuardNestAccessibilityService : AccessibilityService() {
             "Blocked $host ($reason)",
             throttleKey = "site:$host",
             category = category,
+        )
+    }
+
+    /**
+     * A family-safe resolver refused [host] after the local lists let it
+     * through. The answer arrives asynchronously, so the child may already
+     * have moved on: only the page still showing that host is blocked.
+     */
+    private fun blockByFamilyDns(host: String) {
+        if (!ForegroundApp.isBrowserForeground()) return
+        val current = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
+        if (current != host && (current == null || !current.endsWith(".$host"))) return
+        showBlockPage(host, "Hare Krishna, this website may not be safe for you")
+        WebHistoryStore.recordBlocked(host, FAMILY_DNS_CATEGORY)
+        AlertLog.log(
+            this, "blockedWebsite",
+            "Blocked $host (flagged by safe browsing)",
+            throttleKey = "site:$host",
+            category = FAMILY_DNS_CATEGORY,
         )
     }
 
@@ -1955,6 +1984,9 @@ class GuardNestAccessibilityService : AccessibilityService() {
         const val IMAGE_GUARD_MAX_SHIFT = 2
         const val IMAGE_GUARD_MAX_MS = IMAGE_GUARD_MS shl IMAGE_GUARD_MAX_SHIFT
         const val OCR_MAX_WIDTH = 720
+        // The family resolvers classify adult content; the parent app already
+        // labels this category.
+        const val FAMILY_DNS_CATEGORY = "adult"
         /** How long a feed video must stay centred before it counts as watched
          *  — only videos actually watched (>30s), not scrolled past, are logged. */
         const val FEED_DWELL_MS = 30_000L

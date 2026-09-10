@@ -314,6 +314,11 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                   _DeviceIssueCard(device: device),
                   const SizedBox(height: AppSpacing.md),
                 ],
+                for (final device in devices)
+                  if (device.missingFilterLists.isNotEmpty) ...[
+                    _FilterListCard(device: device),
+                    const SizedBox(height: AppSpacing.md),
+                  ],
                 // Null-checked rather than `_live` so `familyId` promotes to
                 // non-null for the screens opened below.
                 if (familyId != null && Db.ready) ...[
@@ -803,6 +808,68 @@ class _HeaderPill extends StatelessWidget {
             letterSpacing: 0.2,
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// A protective category whose domain list never reached the device: the
+/// site-blocking for that category is not happening, whatever the switches say.
+class _FilterListCard extends StatelessWidget {
+  const _FilterListCard({required this.device});
+  final Device device;
+
+  static const _labels = <String, String>{
+    'adult': 'adult sites',
+    'gambling': 'gambling sites',
+    'drugs': 'drug sites',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final missing =
+        device.missingFilterLists.map((c) => _labels[c] ?? c).join(', ');
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppSpacing.md),
+      decoration: BoxDecoration(
+        color: AppColors.warning.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(
+            Icons.cloud_off_rounded,
+            color: AppColors.warning,
+            size: 20,
+          ),
+          const SizedBox(width: AppSpacing.sm),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${device.label} has no block list for $missing',
+                  style: const TextStyle(
+                    color: AppColors.warning,
+                    fontWeight: FontWeight.w600,
+                    fontSize: 13,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'The device could not download the list yet, so those sites '
+                  'are only caught by keywords. It retries while online.',
+                  style: TextStyle(
+                    color: AppColors.textSecondaryOf(context),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

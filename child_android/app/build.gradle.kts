@@ -23,7 +23,7 @@ android {
         applicationId = "com.guardnest.kid"
         minSdk = 24
         targetSdk = 35
-        versionCode = 57
+        versionCode = 58
         versionName = "1.0.0"
     }
 

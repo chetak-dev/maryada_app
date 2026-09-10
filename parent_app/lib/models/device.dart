@@ -45,6 +45,11 @@ class Device {
   final String? lastError;
   final DateTime? lastErrorAt;
 
+  /// Domains held per web-filter category on this device (Android reports
+  /// it from build 58). Empty when unreported; see [missingFilterLists].
+  final Map<String, int> filterLists;
+  final DateTime? filterListsAt;
+
   const Device({
     required this.id,
     required this.deviceModel,
@@ -62,7 +67,21 @@ class Device {
     this.capabilities = const {},
     this.lastError,
     this.lastErrorAt,
+    this.filterLists = const {},
+    this.filterListsAt,
   });
+
+  /// The always-on categories whose domain list this device has NOT loaded.
+  /// Only meaningful once the device reports lists at all; an older build
+  /// reports nothing and is not flagged.
+  List<String> get missingFilterLists => filterLists.isEmpty
+      ? const []
+      : [
+          for (final c in _protectiveCategories)
+            if ((filterLists[c] ?? 0) == 0) c,
+        ];
+
+  static const _protectiveCategories = ['adult', 'gambling', 'drugs'];
 
   /// True unless this device says otherwise.
   bool supports(String feature) => capabilities[feature] ?? true;
@@ -236,6 +255,7 @@ class Device {
   }) {
     final rawProt = m['protections'];
     final rawCaps = m['capabilities'];
+    final rawLists = m['filterLists'];
     final own = (m['lastSeenAt'] as Timestamp?)?.toDate();
     return Device(
       id: id,
@@ -262,6 +282,12 @@ class Device {
       },
       lastError: m['lastError'] as String?,
       lastErrorAt: (m['lastErrorAt'] as Timestamp?)?.toDate(),
+      filterLists: {
+        if (rawLists is Map)
+          for (final e in rawLists.entries)
+            e.key.toString(): (e.value as num?)?.toInt() ?? 0,
+      },
+      filterListsAt: (m['filterListsAt'] as Timestamp?)?.toDate(),
     );
   }
 
