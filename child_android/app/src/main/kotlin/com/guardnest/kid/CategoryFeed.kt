@@ -2,7 +2,6 @@ package com.guardnest.kid
 
 import android.content.Context
 import android.util.Log
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -97,11 +96,10 @@ object CategoryFeed {
                     if (FEED_URLS.containsKey(cat)) {
                         for (url in FEED_URLS[cat]!!) {
                             if (set.size >= MAX_DOMAINS) break
-                            download(url)?.let { parseInto(it, set) }
+                            downloadInto(url, set)
                         }
                     } else {
-                        val bytes = downloadBytes(ARCHIVE_URLS[cat] ?: continue)
-                        if (bytes != null) parseInto(extractTarGzDomains(bytes), set)
+                        downloadArchiveInto(ARCHIVE_URLS[cat] ?: continue, set)
                     }
                     if (set.isNotEmpty()) {
                         // Cache the deduped, bounded list (not the raw file), so
@@ -168,19 +166,22 @@ object CategoryFeed {
     private fun cacheFile(ctx: Context, cat: String) =
         File(ctx.filesDir, "catfeed2_$cat.txt")
 
-    private fun download(url: String): String? {
+    /** Streams a hosts-format list straight into [out], stopping at the cap,
+     *  so a multi-MB list never sits in memory as one string. */
+    private fun downloadInto(url: String, out: MutableSet<String>) {
         var conn: HttpURLConnection? = null
-        return try {
+        try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 20000
                 requestMethod = "GET"
             }
-            if (conn.responseCode != 200) return null
-            conn.inputStream.bufferedReader().use { it.readText() }
+            if (conn.responseCode != 200) return
+            conn.inputStream.bufferedReader().use { reader ->
+                parseLines(reader.lineSequence(), out)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "download failed: $url", e)
-            null
         } finally {
             try {
                 conn?.disconnect()
@@ -189,20 +190,19 @@ object CategoryFeed {
         }
     }
 
-    private fun downloadBytes(url: String): ByteArray? {
+    private fun downloadArchiveInto(url: String, out: MutableSet<String>) {
         var conn: HttpURLConnection? = null
-        return try {
+        try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 readTimeout = 30000
                 requestMethod = "GET"
                 instanceFollowRedirects = true
             }
-            if (conn.responseCode != 200) return null
-            conn.inputStream.use { it.readBytes() }
+            if (conn.responseCode != 200) return
+            conn.inputStream.use { extractTarGzDomains(it, out) }
         } catch (e: Exception) {
             Log.w(TAG, "download failed: $url", e)
-            null
         } finally {
             try {
                 conn?.disconnect()
@@ -212,13 +212,12 @@ object CategoryFeed {
     }
 
     /**
-     * Gunzips a .tar.gz and concatenates every "domains" file it contains (UT1
+     * Gunzips a .tar.gz stream and parses every "domains" file it contains (UT1
      * blacklists store one domain per line in a file named `.../domains`).
      */
-    private fun extractTarGzDomains(gz: ByteArray): String {
-        val out = StringBuilder()
+    private fun extractTarGzDomains(gz: InputStream, out: MutableSet<String>) {
         try {
-            GZIPInputStream(ByteArrayInputStream(gz)).use { input ->
+            GZIPInputStream(gz).use { input ->
                 val header = ByteArray(512)
                 while (true) {
                     if (!readFully(input, header, 512)) break
@@ -229,7 +228,7 @@ object CategoryFeed {
                     if (name.endsWith("/domains") || name == "domains") {
                         val data = ByteArray(size)
                         if (!readFully(input, data, size)) break
-                        out.append(String(data, Charsets.UTF_8)).append('\n')
+                        parseInto(String(data, Charsets.UTF_8), out)
                         val pad = padded - size
                         if (pad > 0) skipFully(input, pad)
                     } else if (padded > 0) {
@@ -239,7 +238,6 @@ object CategoryFeed {
             }
         } catch (_: Exception) {
         }
-        return out.toString()
     }
 
     private fun readFully(input: InputStream, buf: ByteArray, len: Int): Boolean {
@@ -286,8 +284,11 @@ object CategoryFeed {
      * [MAX_DOMAINS]. Allocation-light (no per-line regex) so huge lists don't
      * exhaust the heap.
      */
-    private fun parseInto(text: String, out: MutableSet<String>) {
-        for (raw in text.lineSequence()) {
+    private fun parseInto(text: String, out: MutableSet<String>) =
+        parseLines(text.lineSequence(), out)
+
+    private fun parseLines(lines: Sequence<String>, out: MutableSet<String>) {
+        for (raw in lines) {
             if (out.size >= MAX_DOMAINS) return
             var line = raw.trim()
             if (line.isEmpty() || line[0] == '#') continue

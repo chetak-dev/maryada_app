@@ -253,6 +253,35 @@ object ContentFilter {
     private val STRONG_TEXT: Set<String> =
         STRONG.filterTo(LinkedHashSet()) { it.contains(' ') }
 
+    private val strongTextMatcher = KeywordMatcher(STRONG_TEXT)
+
+    // Rebuilt only when the parent/backend set is replaced (they are @Volatile
+    // vars swapped wholesale), so the per-scan cost is a single text pass.
+    private var parentMatcherFor: Set<String>? = null
+    private var parentMatcher = KeywordMatcher(emptyList())
+    private var backendMatcherFor: Set<String>? = null
+    private var backendMatcher = KeywordMatcher(emptyList())
+
+    @Synchronized
+    private fun parentTextMatcher(): KeywordMatcher {
+        val words = parentKeywords
+        if (words !== parentMatcherFor) {
+            parentMatcher = KeywordMatcher(words.filter { it.length >= 3 })
+            parentMatcherFor = words
+        }
+        return parentMatcher
+    }
+
+    @Synchronized
+    private fun backendTextMatcher(): KeywordMatcher {
+        val words = backendKeywords
+        if (words !== backendMatcherFor) {
+            backendMatcher = KeywordMatcher(words.filter { it.length >= 3 })
+            backendMatcherFor = words
+        }
+        return backendMatcher
+    }
+
     /** The category a matched term belongs to, or null for parent words. */
     fun categoryOf(term: String): String? {
         val t = term.lowercase()
@@ -373,18 +402,12 @@ object ContentFilter {
         if (textLower.isBlank()) return null
 
         // Parent + backend keywords: a single match blocks (curated lists).
-        for (w in parentKeywords) {
-            if (w.length >= 3 && textLower.contains(w)) return w
-        }
-        for (w in backendKeywords) {
-            if (w.length >= 3 && textLower.contains(w)) return w
-        }
+        parentTextMatcher().firstMatch(textLower)?.let { return it }
+        backendTextMatcher().firstMatch(textLower)?.let { return it }
 
         // Strong built-in phrases: a single match blocks. Single-word brands
         // are host-only (see STRONG_TEXT).
-        for (t in STRONG_TEXT) {
-            if (textLower.contains(t)) return t
-        }
+        strongTextMatcher.firstMatch(textLower)?.let { return it }
 
         // Generic terms are judged by concentration, not by count.
         return weakVerdict(textLower)

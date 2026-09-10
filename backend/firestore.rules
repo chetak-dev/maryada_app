@@ -83,7 +83,14 @@ service cloud.firestore {
             && request.resource.data.role == resource.data.role
             && request.resource.data.access == resource.data.access
             && request.resource.data.maxChildren == resource.data.maxChildren
-            && request.resource.data.suspended == resource.data.suspended)
+            && request.resource.data.suspended == resource.data.suspended
+            // Which household (and which of its groups) an account sees is
+            // the site admin's decision; an account could otherwise point
+            // itself at another family and then join it below.
+            && request.resource.data.get('familyId', '')
+                == resource.data.get('familyId', '')
+            && request.resource.data.get('tagId', '')
+                == resource.data.get('tagId', ''))
         // Redeeming a grant on an account that already exists, which is how a
         // re-grant (say edit -> view only) takes effect. Role, access and limit
         // come from the grant, and a suspension can't be lifted this way.
@@ -94,16 +101,31 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // Access grants created by the site admin (`invites/{email}`). Any signed-in
-    // user may read (to find/redeem their own grant); only the site admin
-    // creates/deletes; redemption is a one-way used:false -> true update.
+    // Access grants created by the site admin (`invites/{email}`). A grant is
+    // visible to the address it was issued to (by id, or by an email query for
+    // grants that predate email keys) and to the site admin; anyone else,
+    // including anonymous child devices, sees nothing. Only the site admin
+    // creates/deletes; redemption is a one-way used:false -> true update by the
+    // recipient, recorded against their own uid.
+    function myEmail() {
+      return isSignedIn() && request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : '';
+    }
+    function isInviteRecipient(code) {
+      return myEmail() != ''
+        && (code == myEmail() || resource.data.get('email', '') == myEmail());
+    }
     match /invites/{code} {
-      allow read: if isSignedIn();
+      allow get: if isAdmin() || isInviteRecipient(code);
+      allow list: if isAdmin()
+        || (myEmail() != '' && resource.data.get('email', '') == myEmail());
       allow create, delete: if isAdmin();
       allow update: if isAdmin()
-        || (isSignedIn()
+        || (isInviteRecipient(code)
             && resource.data.used == false
             && request.resource.data.used == true
+            && request.resource.data.usedBy == request.auth.uid
             && request.resource.data.diff(resource.data)
                 .affectedKeys().hasOnly(['used', 'usedBy', 'usedAt']));
     }
@@ -168,14 +190,20 @@ service cloud.firestore {
     // A device claiming a child slot for the first time must present the
     // one-time pairing code that the parent generated for exactly that child.
     // Without this any anonymous client that guessed a family/child id could
-    // write itself in as the device and take the slot over.
+    // write itself in as the device and take the slot over. The code's 15-min
+    // expiry is enforced here as well, not only by the device's own clock.
+    function pairingCode() {
+      return get(/databases/$(database)/documents/pairingCodes/$(request.resource.data.pairingCode)).data;
+    }
     function isPairingClaim(familyId, childId) {
       return request.resource.data.deviceUid == request.auth.uid
         && request.resource.data.pairingCode is string
         && exists(/databases/$(database)/documents/pairingCodes/$(request.resource.data.pairingCode))
-        && get(/databases/$(database)/documents/pairingCodes/$(request.resource.data.pairingCode)).data.used == false
-        && get(/databases/$(database)/documents/pairingCodes/$(request.resource.data.pairingCode)).data.familyId == familyId
-        && get(/databases/$(database)/documents/pairingCodes/$(request.resource.data.pairingCode)).data.childId == childId;
+        && pairingCode().used == false
+        && pairingCode().familyId == familyId
+        && pairingCode().childId == childId
+        && pairingCode().get('expiresAt', null) is timestamp
+        && pairingCode().expiresAt > request.time;
     }
 
     // A device that is already bound to this child keeps writing (heartbeat,
@@ -285,6 +313,9 @@ service cloud.firestore {
           || isPairingClaim(familyId, childId);
 
         // Per-child subtree (usage, location, geofences, installed apps, ...).
+        // A device reports into it but never writes `appRules`: those are the
+        // guardian's decisions about the device, and the device could
+        // otherwise unblock itself.
         match /{document=**} {
           allow read: if isAdmin()
             || isParentOf(familyId)
@@ -292,8 +323,10 @@ service cloud.firestore {
             || (isSignedIn() && childDeviceUid(familyId, childId) == request.auth.uid);
           allow write: if (isParentOf(familyId) && canEdit())
             || isAdmin()
-            || isDeviceOfChild(familyId, childId)
-            || (isSignedIn() && childDeviceUid(familyId, childId) == request.auth.uid);
+            || (document[0] != 'appRules'
+                && (isDeviceOfChild(familyId, childId)
+                    || (isSignedIn()
+                        && childDeviceUid(familyId, childId) == request.auth.uid)));
         }
       }
 

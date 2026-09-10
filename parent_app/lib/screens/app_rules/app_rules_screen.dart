@@ -96,19 +96,14 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
             .toList();
         for (final app in _apps) {
           // A row can govern several packages, and an older build wrote the
-          // rule against whichever one it happened to show. Any of them
-          // carrying a rule means the app is ruled.
-          final r = app.allPackages
-              .map((p) => saved[p])
-              .firstWhere((x) => x != null, orElse: () => null);
+          // rule against whichever one it happened to show.
+          final r = mergeRules(app.allPackages.map((p) => saved[p]));
           if (r != null) {
             app.blocked = r.blocked;
             app.dailyLimitMinutes = r.dailyLimitMinutes;
             app.bankingAllowed = r.bankingAllowed;
           }
-          final f = app.allPackages
-              .map((p) => family[p])
-              .firstWhere((x) => x != null, orElse: () => null);
+          final f = mergeRules(app.allPackages.map((p) => family[p]));
           if (f != null) {
             app.blockedByFamily = f.blocked;
             app.bankingByFamily = f.bankingAllowed;
@@ -132,18 +127,15 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
     try {
       // Every package behind this name, or the child would simply open the
       // manufacturer's build of the app that was left unruled.
-      await Future.wait([
-        for (final pkg in app.allPackages)
-          AppRulesRepository.instance.setRule(
-            widget.familyId!,
-            packageName: pkg,
-            appName: app.appName,
-            blocked: app.blocked,
-            dailyLimitMinutes: app.dailyLimitMinutes,
-            bankingAllowed: app.bankingAllowed,
-            childId: widget.childId,
-          ),
-      ]);
+      await AppRulesRepository.instance.setRules(
+        widget.familyId!,
+        packageNames: app.allPackages,
+        appName: app.appName,
+        blocked: app.blocked,
+        dailyLimitMinutes: app.dailyLimitMinutes,
+        bankingAllowed: app.bankingAllowed,
+        childId: widget.childId,
+      );
     } catch (e) {
       if (!mounted) return;
       setState(revert);

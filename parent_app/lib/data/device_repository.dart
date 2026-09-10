@@ -58,10 +58,10 @@ class DeviceRepository {
       await Db.instance.collection('devices').doc(deviceId).delete();
     } catch (_) {}
 
-    Map<String, dynamic> data = const {};
-    try {
-      data = (await childRef.get()).data() ?? const {};
-    } catch (_) {}
+    // Not caught: the device is already revoked above, and a failed read must
+    // not be mistaken for "no other devices" and wipe the profile's history.
+    final snapshot = await childRef.get(const GetOptions(source: Source.server));
+    final data = snapshot.data() ?? const <String, dynamic>{};
 
     // Stop the pairing slot pointing at the removed installation.
     if ((data['deviceUid'] ?? '') == deviceId) {
@@ -74,13 +74,7 @@ class DeviceRepository {
     // Last device gone: wipe every remaining trace (usage, location, chats,
     // alerts, the legacy 'current' docs) and un-pair the profile so it shows
     // no status and no apps.
-    final devices = data['devices'];
-    final anyActive = devices is Map &&
-        devices.entries.any((e) =>
-            e.key != deviceId &&
-            e.value is Map &&
-            (e.value as Map)['revoked'] != true);
-    if (!anyActive) {
+    if (!otherDevicesActive(data, deviceId)) {
       await DataClearRepository.instance.clearChildActivity(familyId, childId);
       await childRef.set({
         'paired': false,
@@ -88,6 +82,22 @@ class DeviceRepository {
         'setupComplete': false,
       }, SetOptions(merge: true));
     }
+  }
+
+  /// Whether any device other than [deviceId] is still linked to the profile.
+  /// A legacy install paired before the `devices` map counts too: `deviceUid`
+  /// is the only thing that names it, so it must not be treated as absent.
+  static bool otherDevicesActive(Map<String, dynamic> data, String deviceId) {
+    final devices = data['devices'];
+    if (devices is Map &&
+        devices.entries.any((e) =>
+            e.key != deviceId &&
+            e.value is Map &&
+            (e.value as Map)['revoked'] != true)) {
+      return true;
+    }
+    final bound = (data['deviceUid'] ?? '').toString();
+    return bound.isNotEmpty && bound != deviceId && data['paired'] == true;
   }
 
   /// Renames a device — a parent-facing label only; the child app keeps

@@ -57,6 +57,7 @@ class _LiveAlertsState extends State<_LiveAlerts> {
       AlertPolicyRepository.instance.watch();
 
   String _forFamily = '';
+  int _limit = AlertsRepository.pageSize;
   Stream<List<Child>>? _kids;
   Stream<List<Alert>>? _alerts;
 
@@ -65,7 +66,14 @@ class _LiveAlertsState extends State<_LiveAlerts> {
     if (familyId == _forFamily && _kids != null) return;
     _forFamily = familyId;
     _kids = FamilyRepository.instance.watchScopedChildren(familyId);
-    _alerts = AlertsRepository.instance.watch(familyId);
+    _alerts = AlertsRepository.instance.watch(familyId, limit: _limit);
+  }
+
+  void _loadOlder() {
+    setState(() {
+      _limit += AlertsRepository.pageSize;
+      _alerts = AlertsRepository.instance.watch(_forFamily, limit: _limit);
+    });
   }
 
   @override
@@ -118,6 +126,8 @@ class _LiveAlertsState extends State<_LiveAlerts> {
                             names.containsKey(a.childId) &&
                             policy.allows(a.type, a.category))
                         .toList();
+                    // A full page means the feed was cut, not exhausted.
+                    final more = (snap.data?.length ?? 0) >= _limit;
                     // A device that has stopped reporting cannot say so itself,
                     // so the one failure that hides every other one is the one
                     // nobody was told about. Worked out here, from the roster,
@@ -129,10 +139,11 @@ class _LiveAlertsState extends State<_LiveAlerts> {
                             kidSnap.data ?? const <Child>[]),
                       ...relevant,
                     ];
-                    if (feed.isEmpty) return _EmptyAlerts();
+                    if (feed.isEmpty && !more) return _EmptyAlerts();
                     return _AlertFeed(
                       alerts: feed,
                       nameFor: (id) => names[id] ?? 'Device',
+                      onLoadOlder: more ? _loadOlder : null,
                     );
                   },
                 );
@@ -175,9 +186,16 @@ extension on _Filter {
 /// child's name; grouping puts each child's alerts together while a profile
 /// with nothing to report simply doesn't appear.
 class _AlertFeed extends StatefulWidget {
-  const _AlertFeed({required this.alerts, required this.nameFor});
+  const _AlertFeed({
+    required this.alerts,
+    required this.nameFor,
+    this.onLoadOlder,
+  });
   final List<Alert> alerts;
   final String Function(String childId) nameFor;
+
+  /// Set while the feed was cut at a page boundary.
+  final VoidCallback? onLoadOlder;
 
   @override
   State<_AlertFeed> createState() => _AlertFeedState();
@@ -206,6 +224,16 @@ class _AlertFeedState extends State<_AlertFeed> {
   Widget build(BuildContext context) {
     final visible = widget.alerts.where(_filter.matches).toList();
     final groups = _grouped(visible);
+    final loadOlder = widget.onLoadOlder;
+    final footer = loadOlder == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
+            child: OutlinedButton(
+              onPressed: loadOlder,
+              child: const Text('Load older alerts'),
+            ),
+          );
     return Column(
       children: [
         SizedBox(
@@ -228,7 +256,12 @@ class _AlertFeedState extends State<_AlertFeed> {
         ),
         Expanded(
           child: visible.isEmpty
-              ? _EmptyAlerts()
+              ? (footer == null
+                  ? _EmptyAlerts()
+                  : ListView(
+                      padding: const EdgeInsets.all(AppSpacing.md),
+                      children: [footer],
+                    ))
               : ListView.builder(
                   padding: const EdgeInsets.fromLTRB(
                     AppSpacing.md,
@@ -236,8 +269,9 @@ class _AlertFeedState extends State<_AlertFeed> {
                     AppSpacing.md,
                     AppSpacing.xxl,
                   ),
-                  itemCount: groups.length,
+                  itemCount: groups.length + (footer == null ? 0 : 1),
                   itemBuilder: (_, i) {
+                    if (i == groups.length) return footer;
                     final g = groups[i];
                     final open = _expanded.contains(g.key);
                     return Padding(

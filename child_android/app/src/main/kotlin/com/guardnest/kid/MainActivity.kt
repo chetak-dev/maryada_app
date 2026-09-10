@@ -37,6 +37,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1220,10 +1221,22 @@ class MainActivity : Activity() {
                     )
                 }
             }
-            .addOnFailureListener {
-                // A denied read usually means the record is gone — allow unlink.
+            .addOnFailureListener { e ->
                 unlinking = false
-                performLocalUnlink()
+                // Rules can't evaluate a deleted record, so a denied read is how
+                // "gone" looks; a network failure proves nothing and must not
+                // release protection.
+                val denied = (e as? FirebaseFirestoreException)?.code ==
+                    FirebaseFirestoreException.Code.PERMISSION_DENIED
+                if (denied) {
+                    performLocalUnlink()
+                } else {
+                    showSheet(
+                        "\uD83D\uDCF6", "Couldn't check",
+                        "No connection to your family right now. Try again " +
+                            "when the device is online.",
+                    )
+                }
             }
     }
 

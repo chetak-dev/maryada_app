@@ -184,6 +184,9 @@ object WebHistoryStore {
     /** True if there's new data worth reporting since the last flush. */
     fun hasChanges(): Boolean = dirty
 
+    /** The last snapshot never reached the server, so it must ship again. */
+    fun markUnsent() = synchronized(lock) { dirty = true }
+
     /** Builds the report payload, rolling in the active page's ongoing time. */
     fun snapshot(): Snapshot =
         snapshotAt(System.currentTimeMillis())
@@ -385,8 +388,8 @@ object WebHistoryStore {
             .toMap()
 
         val match: Pair<String, String?> = when {
-            (host == "google.com" || host.startsWith("google.") || host.contains(".google.")) &&
-                path.startsWith("/search") -> "Google" to params["q"]
+            WebFilter.isGoogleHost(host) && path.startsWith("/search") ->
+                "Google" to params["q"]
             (host == "bing.com" || host.endsWith(".bing.com")) && path.startsWith("/search") ->
                 "Bing" to params["q"]
             host == "duckduckgo.com" -> "DuckDuckGo" to params["q"]
@@ -398,7 +401,7 @@ object WebHistoryStore {
             host == "search.brave.com" -> "Brave" to params["q"]
             host.endsWith("baidu.com") -> "Baidu" to params["wd"]
             host.endsWith("ask.com") -> "Ask" to params["q"]
-            (host.startsWith("yandex.") || host.contains(".yandex.")) ->
+            WebFilter.isYandexHost(host) ->
                 "Yandex" to params["text"]
             (host == "youtube.com" || host.endsWith(".youtube.com")) && path == "/results" ->
                 "YouTube" to params["search_query"]

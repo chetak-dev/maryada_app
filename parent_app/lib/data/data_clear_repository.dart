@@ -62,6 +62,21 @@ class DataClearRepository {
     return out;
   }
 
+  /// The paired children of one family, for a guardian-run purge.
+  Future<List<ChildRef>> listFamilyChildren(String familyId) async {
+    final kids = await Db.families.doc(familyId).collection('children').get();
+    return [
+      for (final k in kids.docs)
+        if (k.data()['paired'] == true)
+          ChildRef(
+            familyId: familyId,
+            childId: k.id,
+            name: (k.data()['name'] ?? 'Child').toString(),
+            ownerEmail: '',
+          ),
+    ];
+  }
+
   /// Clears activity for [children]. When [cutoff] is null, removes ALL history;
   /// otherwise removes only records older than [cutoff]. Children and their
   /// collections are cleared in parallel — sequential awaits made a full wipe
@@ -79,12 +94,11 @@ class DataClearRepository {
     await Future.wait([
       for (final c in children) _clearChild(c.familyId, c.childId, cutoffMs),
     ]);
-    // Alerts are activity too: the site admin's clear removes the family's
-    // whole feed, not only rows tagged with the included children — alerts of
-    // deleted or unpaired profiles used to survive every wipe.
+    // Only the included children's alerts: a child the admin excluded keeps
+    // its feed. Unattributed rows (no childId) go with them.
     await Future.wait([
-      for (final familyId in childIdsByFamily.keys)
-        _clearAlerts(familyId, null, cutoffMs),
+      for (final entry in childIdsByFamily.entries)
+        _clearAlerts(entry.key, entry.value, cutoffMs),
     ]);
   }
 
@@ -242,6 +256,10 @@ class DataClearRepository {
     // still on screen — which read as "WhatsApp stopped working" to an admin.
     // Skipped during profile deletion: a merge write would resurrect the
     // just-deleted child doc as a stub.
+    // The device treats this stamp as "drop everything", so an age-only clear
+    // must not set it: the old records are already gone server-side and the
+    // device's recent history would be wiped for nothing.
+    if (cutoffMs != null) return;
     final childDoc = await childRef.get();
     if (childDoc.exists) {
       await childRef.set(

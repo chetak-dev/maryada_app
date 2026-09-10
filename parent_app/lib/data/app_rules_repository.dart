@@ -45,6 +45,30 @@ class InstalledAppInfo {
       packageNames.isEmpty ? [packageName] : packageNames;
 }
 
+/// The one rule a row can show for the several packages it governs.
+///
+/// Reading only the first ruled package hid a mixed state (one manufacturer's
+/// build blocked, the rest open). The strictest setting wins so the switch
+/// says what the child actually feels, and the next save aligns them all.
+AppRuleData? mergeRules(Iterable<AppRuleData?> rules) {
+  AppRuleData? out;
+  for (final r in rules) {
+    if (r == null) continue;
+    if (out == null) {
+      out = r;
+      continue;
+    }
+    final a = out.dailyLimitMinutes;
+    final b = r.dailyLimitMinutes;
+    out = AppRuleData(
+      blocked: out.blocked || r.blocked,
+      dailyLimitMinutes: a == 0 ? b : (b == 0 ? a : (a < b ? a : b)),
+      bankingAllowed: out.bankingAllowed || r.bankingAllowed,
+    );
+  }
+  return out;
+}
+
 /// Collapses apps that share a display name into a single row governing every
 /// one of their packages.
 ///
@@ -117,13 +141,38 @@ class AppRulesRepository {
     required int dailyLimitMinutes,
     required bool bankingAllowed,
     String? childId,
+  }) => setRules(
+        familyId,
+        packageNames: [packageName],
+        appName: appName,
+        blocked: blocked,
+        dailyLimitMinutes: dailyLimitMinutes,
+        bankingAllowed: bankingAllowed,
+        childId: childId,
+      );
+
+  /// Writes the same rule to every package in one batch, so a row governing
+  /// several packages is never left half-applied by one rejected write.
+  Future<void> setRules(
+    String familyId, {
+    required List<String> packageNames,
+    required String appName,
+    required bool blocked,
+    required int dailyLimitMinutes,
+    required bool bankingAllowed,
+    String? childId,
   }) {
-    return _col(familyId, childId).doc(packageName).set({
-      'appName': appName,
-      'blocked': blocked,
-      'dailyLimitMinutes': dailyLimitMinutes,
-      'bankingAllowed': bankingAllowed,
-    }, SetOptions(merge: true));
+    final col = _col(familyId, childId);
+    final batch = col.firestore.batch();
+    for (final pkg in packageNames) {
+      batch.set(col.doc(pkg), {
+        'appName': appName,
+        'blocked': blocked,
+        'dailyLimitMinutes': dailyLimitMinutes,
+        'bankingAllowed': bankingAllowed,
+      }, SetOptions(merge: true));
+    }
+    return batch.commit();
   }
 
   /// Loads the real installed apps reported by the family's child devices,

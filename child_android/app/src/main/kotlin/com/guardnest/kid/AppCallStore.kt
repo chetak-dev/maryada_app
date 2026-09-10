@@ -146,6 +146,9 @@ object AppCallStore {
 
     fun hasChanges(): Boolean = dirty
 
+    /** The last snapshot never reached the server, so it must ship again. */
+    fun markUnsent() = synchronized(lock) { dirty = true }
+
     fun snapshot(): List<Map<String, Any>> = synchronized(lock) {
         prune(System.currentTimeMillis())
         dirty = false

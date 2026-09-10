@@ -10,10 +10,14 @@ class AlertsRepository {
   AlertsRepository._();
   static final instance = AlertsRepository._();
 
+  /// One page of the feed. A busy day on one device fills a page on its
+  /// own, so the screen asks for more pages rather than a bigger first one.
+  static const pageSize = 250;
+
   /// [limit] is family-wide, not per child: a household with a dozen profiles
   /// shares it, so a busy day on one device used to push every other child's
   /// alerts off the end before the parent ever saw them.
-  Stream<List<Alert>> watch(String familyId, {int limit = 250}) {
+  Stream<List<Alert>> watch(String familyId, {int limit = pageSize}) {
     return Db.families
         .doc(familyId)
         .collection('alerts')

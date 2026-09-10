@@ -130,12 +130,28 @@ object WebFilter {
      *  Yandex, or one of [SEARCH_ENGINES]). */
     fun isSearchEngine(host: String): Boolean {
         val h = host.lowercase().removePrefix("www.")
-        if (h == "google.com" || h.startsWith("google.") || h.contains(".google.")) {
-            return true
-        }
-        if (h == "bing.com" || h.startsWith("yandex.")) return true
+        if (isGoogleHost(h) || isBrandHost(h, "yandex")) return true
+        if (h == "bing.com") return true
         return SEARCH_ENGINES.any { h == it || h.endsWith(".$it") }
     }
+
+    /** Google's own results hosts only: google.<tld> or google.co<m>.<cc>.
+     *  A plain "contains google" test let any site skip the content scan by
+     *  picking a hostname like google.example.net. */
+    fun isGoogleHost(host: String): Boolean = isBrandHost(host, "google")
+
+    fun isYandexHost(host: String): Boolean = isBrandHost(host, "yandex")
+
+    private fun isBrandHost(host: String, brand: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        val label = "$brand."
+        val i = h.lastIndexOf(label)
+        if (i < 0) return false
+        if (i > 0 && h[i - 1] != '.') return false
+        return BRAND_TLD.matches(h.substring(i + label.length))
+    }
+
+    private val BRAND_TLD = Regex("^(com|[a-z]{2}|co\\.[a-z]{2}|com\\.[a-z]{2})$")
 
     /** True if [host] should be blocked (exact/subdomain site or a category hit). */
     fun isBlocked(host: String): Boolean = reasonFor(host) != null

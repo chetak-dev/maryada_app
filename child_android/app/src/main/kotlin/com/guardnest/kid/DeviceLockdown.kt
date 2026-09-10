@@ -135,6 +135,11 @@ object DeviceLockdown {
                 // UserManager.DISALLOW_ADD_CLONE_PROFILE (API 34+).
                 dpm.addUserRestriction(admin, "no_add_clone_profile")
             }
+            // A hand-set Private DNS (DNS-over-TLS) would carry every lookup
+            // past the filter's resolver.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
+            }
             // Bedtime and pause are decided by the device clock, so a child who
             // can set the time back could skip bedtime. Forcing network time
             // removes that bypass (and stops manual date/time changes entirely).
@@ -196,6 +201,9 @@ object DeviceLockdown {
             try {
                 val restrictions = android.os.Bundle().apply {
                     putInt("IncognitoModeAvailability", 1)
+                    // Chrome's own DNS-over-HTTPS would carry lookups past the
+                    // filter's resolver.
+                    putString("DnsOverHttpsMode", "off")
                 }
                 dpm.setApplicationRestrictions(admin, pkg, restrictions)
             } catch (_: Exception) {
@@ -217,6 +225,7 @@ object DeviceLockdown {
             try {
                 val restrictions = android.os.Bundle().apply {
                     putInt("IncognitoModeAvailability", value)
+                    putString("DnsOverHttpsMode", "off")
                 }
                 dpm.setApplicationRestrictions(admin, pkg, restrictions)
             } catch (_: Exception) {
@@ -233,7 +242,7 @@ object DeviceLockdown {
     private fun removeSecondaryUsers(ctx: Context) {
         val dpm = dpm(ctx)
         val admin = admin(ctx)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         try {
             for (user in dpm.getSecondaryUsers(admin)) {
                 try {
@@ -262,6 +271,9 @@ object DeviceLockdown {
             dpm.clearUserRestriction(admin, UserManager.DISALLOW_ADD_MANAGED_PROFILE)
             if (Build.VERSION.SDK_INT >= 34) {
                 dpm.clearUserRestriction(admin, "no_add_clone_profile")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_PRIVATE_DNS)
             }
             dpm.clearUserRestriction(admin, UserManager.DISALLOW_CONFIG_DATE_TIME)
             @Suppress("DEPRECATION")

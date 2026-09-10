@@ -80,7 +80,18 @@ class WebFilterTest {
         assertTrue(WebFilter.isSearchEngine("google.co.in"))
         assertTrue(WebFilter.isSearchEngine("duckduckgo.com"))
         assertTrue(WebFilter.isSearchEngine("yandex.ru"))
+        assertTrue(WebFilter.isSearchEngine("images.google.com.au"))
         assertFalse(WebFilter.isSearchEngine("example.com"))
+    }
+
+    @Test
+    fun `a look-alike hostname does not earn the search-engine exemption`() {
+        assertFalse(WebFilter.isSearchEngine("google.example.net"))
+        assertFalse(WebFilter.isSearchEngine("bad.google.fake.net"))
+        assertFalse(WebFilter.isSearchEngine("notgoogle.com"))
+        assertFalse(WebFilter.isSearchEngine("google.com.evil.io"))
+        assertFalse(WebFilter.isSearchEngine("yandex.example.org"))
+        assertFalse(WebFilter.isSearchEngine("mybing.com"))
     }
 
     @Test

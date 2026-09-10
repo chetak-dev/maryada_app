@@ -125,6 +125,9 @@ object YoutubeStore {
 
     fun hasChanges(): Boolean = dirty
 
+    /** The last snapshot never reached the server, so it must ship again. */
+    fun markUnsent() = synchronized(lock) { dirty = true }
+
     /** Empties the store after a server-side wipe, so the next flush doesn't
      *  resurrect the deleted history from this device's local copy. */
     fun clearAll() {

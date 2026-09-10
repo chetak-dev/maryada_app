@@ -245,8 +245,18 @@ object ChildStore {
     fun isPaired(ctx: Context): Boolean =
         familyId(ctx) != null && childId(ctx) != null
 
+    /** Drops the pairing and every history captured for that family, so a
+     *  re-pair never hands the old family's browsing/chat data to the new one. */
     fun clear(ctx: Context) {
         prefs(ctx).edit().clear().apply()
+        WebHistoryStore.init(ctx)
+        WebHistoryStore.clearAll()
+        YoutubeStore.init(ctx)
+        YoutubeStore.clearAll()
+        AppCallStore.init(ctx)
+        AppCallStore.clearAll()
+        MessageStore.init(ctx)
+        MessageStore.resetForClear()
     }
 
     // ----- Lockbox / banking-mode state -----

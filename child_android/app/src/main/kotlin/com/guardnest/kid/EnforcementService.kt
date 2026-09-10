@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -32,6 +33,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Always-on enforcement. Keeps the family's screen-time rule applied locally so
@@ -45,6 +47,11 @@ import java.util.Locale
 class EnforcementService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
+
+    /** Content-provider reads (call log, SMS) that must not stall the guards. */
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "maryada-io").apply { isDaemon = true }
+    }
 
     /**
      * Every Firestore snapshot listener we hold. Registering here (instead of a
@@ -136,6 +143,8 @@ class EnforcementService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(tick)
         handler.removeCallbacks(lockGuard)
+        cancelFreshFix()
+        ioExecutor.shutdownNow()
         detachListeners()
         unregisterPackageChanges()
         LockOverlay.hide(this, force = true)
@@ -472,7 +481,8 @@ class EnforcementService : Service() {
             payload["lat"] = lat
             payload["lng"] = lng
             payload["locationAccuracy"] = fixAccuracy
-            payload["locationUpdatedAt"] = FieldValue.serverTimestamp()
+            payload["locationUpdatedAt"] =
+                if (fixAt > 0L) Timestamp(Date(fixAt)) else FieldValue.serverTimestamp()
             fixAddress?.let { payload["address"] = it }
         }
         // This device's own copy, under its uid, so a profile can hold several
@@ -584,6 +594,7 @@ class EnforcementService : Service() {
     @Volatile private var fixLng: Double? = null
     @Volatile private var fixAccuracy: Double = 0.0
     @Volatile private var fixAddress: String? = null
+    @Volatile private var fixAt: Long = 0L
 
     /** Periodically checks for a remotely-published app update (OTA). */
     private fun checkForUpdate() {
@@ -625,29 +636,47 @@ class EnforcementService : Service() {
 
     /** Asks the OS for a single fresh location and reports it when it arrives. */
     private fun requestFreshFix(lm: LocationManager) {
+        // One request at a time: indoors, a fix may never come, and a new
+        // listener every cycle on top of the old ones kept the GPS running.
+        if (fixListener != null) return
         val providers = lm.getProviders(true).filter {
             it == LocationManager.GPS_PROVIDER || it == LocationManager.NETWORK_PROVIDER
         }
         if (providers.isEmpty()) return
-        try {
-            val listener = object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    writeLocation(location)
-                    try {
-                        lm.removeUpdates(this)
-                    } catch (_: Exception) {
-                    }
-                }
-
-                @Deprecated("Required on older APIs")
-                override fun onStatusChanged(p: String?, status: Int, extras: Bundle?) {}
-                override fun onProviderEnabled(provider: String) {}
-                override fun onProviderDisabled(provider: String) {}
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                cancelFreshFix()
+                writeLocation(location)
             }
+
+            @Deprecated("Required on older APIs")
+            override fun onStatusChanged(p: String?, status: Int, extras: Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+        fixListener = listener
+        try {
             for (provider in providers) {
                 lm.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
             }
+            handler.postDelayed(fixTimeout, FIX_TIMEOUT_MS)
         } catch (_: SecurityException) {
+            cancelFreshFix()
+        } catch (_: Exception) {
+            cancelFreshFix()
+        }
+    }
+
+    private var fixListener: LocationListener? = null
+    private val fixTimeout = Runnable { cancelFreshFix() }
+
+    private fun cancelFreshFix() {
+        handler.removeCallbacks(fixTimeout)
+        val listener = fixListener ?: return
+        fixListener = null
+        try {
+            (getSystemService(Context.LOCATION_SERVICE) as LocationManager)
+                .removeUpdates(listener)
         } catch (_: Exception) {
         }
     }
@@ -665,6 +694,9 @@ class EnforcementService : Service() {
         val lat = loc.latitude
         val lng = loc.longitude
         val acc = loc.accuracy.toDouble()
+        // A cached fix can be hours old; stamping it with the report time told
+        // the parent the child was somewhere "just now".
+        val fixedAt = if (loc.time > 0L) loc.time else System.currentTimeMillis()
 
         Thread {
             val address = reverseGeocode(lat, lng)
@@ -672,6 +704,7 @@ class EnforcementService : Service() {
             fixLng = lng
             fixAccuracy = acc
             fixAddress = address
+            fixAt = fixedAt
             val childRef = FirebaseFirestore.getInstance()
                 .collection("families").document(familyId)
                 .collection("children").document(childId)
@@ -683,7 +716,7 @@ class EnforcementService : Service() {
                     "lat" to lat,
                     "lng" to lng,
                     "locationAccuracy" to acc,
-                    "at" to FieldValue.serverTimestamp(),
+                    "at" to Timestamp(Date(fixedAt)),
                 )
                 if (address != null) point["address"] = address
                 childRef.collection("locationHistory").add(point)
@@ -869,6 +902,10 @@ class EnforcementService : Service() {
                 ),
                 SetOptions.merge()
             )
+            .addOnFailureListener {
+                WebHistoryStore.markUnsent()
+                Diag.warn(this, "reportWebHistory", it)
+            }
     }
 
     private var lastPermPrompt = 0L
@@ -1164,6 +1201,7 @@ class EnforcementService : Service() {
 
     private var lastCallReport = 0L
     private var lastCallDigest = 0
+    private var callReadInFlight = false
 
     /**
      * Reports the child's recent call log to the parent (throttled). Needs the
@@ -1172,14 +1210,37 @@ class EnforcementService : Service() {
      * The log changes a handful of times a day, so the write only happens when
      * the contents actually differ — re-sending an identical list every cycle
      * burned most of this device's daily write budget saying nothing.
+     *
+     * The provider query walks up to several hundred rows, so it runs off the
+     * main thread; a stall there froze the lock overlay and every guard.
      */
     private fun reportCallHistory() {
         val now = System.currentTimeMillis()
-        if (now - lastCallReport < CALLS_MS) return
+        if (callReadInFlight || now - lastCallReport < CALLS_MS) return
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
-        val calls = CallLogReporter.recent(this, callHistoryMax) ?: return
-        lastCallReport = now
+        val max = callHistoryMax
+        callReadInFlight = true
+        ioExecutor.execute {
+            val calls = try {
+                CallLogReporter.recent(this, max)
+            } catch (_: Throwable) {
+                null
+            }
+            handler.post {
+                callReadInFlight = false
+                if (calls != null) publishCallHistory(familyId, childId, calls, now)
+            }
+        }
+    }
+
+    private fun publishCallHistory(
+        familyId: String,
+        childId: String,
+        calls: List<CallLogReporter.CallEntry>,
+        at: Long,
+    ) {
+        lastCallReport = at
         val payload = calls.map {
             mapOf(
                 "number" to it.number,
@@ -1191,7 +1252,6 @@ class EnforcementService : Service() {
         }
         val digest = payload.hashCode()
         if (digest == lastCallDigest) return
-        lastCallDigest = digest
         reportDoc(familyId, childId, "callHistory")
             .set(
                 mapOf(
@@ -1201,10 +1261,15 @@ class EnforcementService : Service() {
                 ),
                 SetOptions.merge()
             )
+            // Only a confirmed write counts as sent; a rejected one used to be
+            // remembered as sent and never retried until the log changed.
+            .addOnSuccessListener { lastCallDigest = digest }
+            .addOnFailureListener { Diag.warn(this, "reportCallHistory", it) }
     }
 
     private var lastSmsReport = 0L
     private var lastSmsDigest = 0
+    private var smsReadInFlight = false
 
     /**
      * Reports the child's recent SMS inbox/sent to the parent (throttled). Needs
@@ -1213,11 +1278,31 @@ class EnforcementService : Service() {
      */
     private fun reportSmsHistory() {
         val now = System.currentTimeMillis()
-        if (now - lastSmsReport < SMS_MS) return
+        if (smsReadInFlight || now - lastSmsReport < SMS_MS) return
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
-        val messages = SmsReader.recent(this, smsHistoryMax) ?: return
-        lastSmsReport = now
+        val max = smsHistoryMax
+        smsReadInFlight = true
+        ioExecutor.execute {
+            val messages = try {
+                SmsReader.recent(this, max)
+            } catch (_: Throwable) {
+                null
+            }
+            handler.post {
+                smsReadInFlight = false
+                if (messages != null) publishSmsHistory(familyId, childId, messages, now)
+            }
+        }
+    }
+
+    private fun publishSmsHistory(
+        familyId: String,
+        childId: String,
+        messages: List<SmsReader.SmsEntry>,
+        at: Long,
+    ) {
+        lastSmsReport = at
         val payload = messages.map {
             mapOf(
                 "address" to it.address,
@@ -1228,7 +1313,6 @@ class EnforcementService : Service() {
         }
         val digest = payload.hashCode()
         if (digest == lastSmsDigest) return
-        lastSmsDigest = digest
         reportDoc(familyId, childId, "smsHistory")
             .set(
                 mapOf(
@@ -1238,6 +1322,8 @@ class EnforcementService : Service() {
                 ),
                 SetOptions.merge()
             )
+            .addOnSuccessListener { lastSmsDigest = digest }
+            .addOnFailureListener { Diag.warn(this, "reportSmsHistory", it) }
     }
 
     private var lastMessagesReport = 0L
@@ -1417,6 +1503,10 @@ class EnforcementService : Service() {
                 ),
                 SetOptions.merge()
             )
+            .addOnFailureListener {
+                YoutubeStore.markUnsent()
+                Diag.warn(this, "reportYoutubeHistory", it)
+            }
     }
 
     private var lastAppCallReport = 0L
@@ -1444,6 +1534,10 @@ class EnforcementService : Service() {
                 ),
                 SetOptions.merge()
             )
+            .addOnFailureListener {
+                AppCallStore.markUnsent()
+                Diag.warn(this, "reportAppCalls", it)
+            }
     }
 
     /**
@@ -1807,6 +1901,7 @@ class EnforcementService : Service() {
         private const val MIN_SMS_HISTORY = 75
         private const val MAX_SMS_HISTORY = 400
         private const val LOCATION_MS = 300_000L
+        private const val FIX_TIMEOUT_MS = 45_000L
         private const val LOCATION_HISTORY_MS = 1_800_000L
         // A new place must be at least this far from the last one recorded, and
         // further than the fix's own accuracy.

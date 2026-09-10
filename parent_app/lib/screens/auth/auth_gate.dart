@@ -1,6 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
+import '../../data/retention_service.dart';
 import '../../data/user_repository.dart';
 import '../../models/app_user.dart';
 import '../../services/auth_service.dart';
@@ -91,6 +92,7 @@ class _RoleRouterState extends State<_RoleRouter> {
             if (u.isSiteAdmin) return const AdminHomeScreen();
             if (u.suspended) return const _SuspendedScreen();
             if (!u.hasAccess) return const _PendingAccessScreen();
+            if (u.canEdit) RetentionService.runForMyFamilyIfDue(widget.uid);
             return AccessScope(
               canEdit: u.canEdit,
               child: HomeShell(uid: widget.uid),

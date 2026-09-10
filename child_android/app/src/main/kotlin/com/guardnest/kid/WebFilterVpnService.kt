@@ -163,31 +163,50 @@ class WebFilterVpnService : VpnService() {
     }
 
     /**
-     * Captures the phone's real DNS servers (before the VPN overrides them) and
-     * appends public fallbacks, so forwarding is reliable. Only IPv4 servers are
-     * kept since the tunnel is IPv4.
+     * The family-safe resolvers ([FamilyDns]) first, then the phone's own DNS
+     * servers as a last resort so a network that blocks outside resolvers still
+     * works (the local lists keep applying there). Only IPv4 servers are kept
+     * since the tunnel is IPv4.
      */
     private fun resolveUpstreams() {
         val list = ArrayList<InetAddress>()
+        for (ip in FamilyDns.UPSTREAMS) {
+            try {
+                list.add(InetAddress.getByName(ip))
+            } catch (_: Exception) {
+            }
+        }
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val lp = cm.getLinkProperties(cm.activeNetwork)
-            lp?.dnsServers?.forEach { if (it is Inet4Address) list.add(it) }
-        } catch (_: Exception) {
-        }
-        for (ip in listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")) {
-            try {
-                val a = InetAddress.getByName(ip)
-                if (list.none { it.hostAddress == a.hostAddress }) list.add(a)
-            } catch (_: Exception) {
+            lp?.dnsServers?.forEach {
+                if (it is Inet4Address && list.none { u -> u.hostAddress == it.hostAddress }) {
+                    list.add(it)
+                }
             }
+        } catch (_: Exception) {
         }
         upstreams = list
     }
 
+    private var lastFallbackWarn = 0L
+
     /** Forwards a DNS query to each upstream in turn until one answers. */
     private fun forward(query: ByteArray): ByteArray? {
-        for (server in upstreams) {
+        val familyCount = FamilyDns.UPSTREAMS.size
+        for ((index, server) in upstreams.withIndex()) {
+            if (index == familyCount) {
+                // Every family resolver failed; the plain resolver now answers.
+                // Surfaced to the parent, since only the local lists filter here.
+                val now = System.currentTimeMillis()
+                if (now - lastFallbackWarn > FALLBACK_WARN_MS) {
+                    lastFallbackWarn = now
+                    Diag.warn(
+                        this, "dns:familyUnreachable",
+                        detail = "family-safe DNS unreachable; using network resolver",
+                    )
+                }
+            }
             val socket = DatagramSocket()
             try {
                 protect(socket)
@@ -244,7 +263,20 @@ class WebFilterVpnService : VpnService() {
             val reply = if (blocked) {
                 buildNxdomain(dns)
             } else {
-                forward(dns) ?: return
+                val answer = forward(dns) ?: return
+                // The family resolver refused it: a site none of our lists knew.
+                // Shown to the parent the same way as a local block. Those
+                // providers classify adult content (Cloudflare also malware);
+                // the parent app already knows this category id.
+                if (ForegroundApp.isBrowserForeground() && FamilyDns.isFilteredReply(answer)) {
+                    WebHistoryStore.recordBlocked(domain, FAMILY_DNS_CATEGORY)
+                    AlertLog.log(
+                        this, "blockedWebsite", "Blocked $domain",
+                        throttleKey = "site:$domain",
+                        category = FAMILY_DNS_CATEGORY,
+                    )
+                }
+                answer
             }
             writeReply(packet, ihl, reply, output)
         } catch (_: Exception) {
@@ -350,6 +382,8 @@ class WebFilterVpnService : VpnService() {
         const val ACTION_STOP = "com.guardnest.kid.STOP_WEB_FILTER"
         private const val TAG = "GuardNestWebFilter"
         private const val VIRTUAL_DNS = "10.111.222.2"
+        private const val FAMILY_DNS_CATEGORY = "adult"
+        private const val FALLBACK_WARN_MS = 30 * 60 * 1000L
 
         /** True while our own tunnel is up, so [VpnWatch] can discount it. */
         @Volatile

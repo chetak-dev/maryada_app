@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import androidx.annotation.RequiresApi
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -102,7 +103,15 @@ class GuardNestAccessibilityService : AccessibilityService() {
         override fun run() {
             var browsing = false
             try {
-                browsing = guardBrowserNow()
+                // The event path may have just run the same pass; one budget
+                // for both keeps the walk at ~2.5/s instead of up to 5/s.
+                val now = System.currentTimeMillis()
+                browsing = if (now - lastBrowserGuard < BROWSER_GUARD_MS) {
+                    ForegroundApp.isBrowserForeground()
+                } else {
+                    lastBrowserGuard = now
+                    guardBrowserNow()
+                }
             } catch (_: Throwable) {
             } finally {
                 // Only poll fast while a browser is actually open; otherwise
@@ -123,6 +132,8 @@ class GuardNestAccessibilityService : AccessibilityService() {
     // aHash of the last scanned browser frame; identical frames skip the OCR
     // pass so a static page costs almost no battery.
     private var lastFrameSig = 0L
+    // Consecutive unchanged frames; the shot interval doubles per step.
+    @Volatile private var staticFrames = 0
     private val imageGuard = object : Runnable {
         override fun run() {
             var browsing = false
@@ -130,10 +141,11 @@ class GuardNestAccessibilityService : AccessibilityService() {
                 browsing = guardBrowserImageNow()
             } catch (_: Throwable) {
             } finally {
-                ytHandler.postDelayed(
-                    this,
-                    if (browsing) IMAGE_GUARD_MS else BROWSER_IDLE_MS,
-                )
+                // A page that hasn't changed and a browser that hasn't fired an
+                // event since the last shot is scanned progressively less often.
+                val delay = if (!browsing) BROWSER_IDLE_MS
+                else minOf(IMAGE_GUARD_MS shl staticFrames, IMAGE_GUARD_MAX_MS)
+                ytHandler.postDelayed(this, delay)
             }
         }
     }
@@ -195,14 +207,16 @@ class GuardNestAccessibilityService : AccessibilityService() {
         // unthrottled it made browsing crawl. Blocking still lands well inside a
         // second, and the 250ms imageGuard/OCR pass is unaffected.
         if (pkg != packageName && ForegroundApp.isBrowserForeground()) {
+            // Any browser event means the tree may differ from the last scan.
+            browserContentDirty = true
+            staticFrames = 0
             val now = System.currentTimeMillis()
             if (now - lastBrowserGuard >= BROWSER_GUARD_MS) {
                 lastBrowserGuard = now
                 if (guardIncognito()) return
                 // Enforce first (URL across all windows + page-text keyword scan) so
                 // a bad site is blocked on load, not only after a refresh.
-                guardBrowserNow()
-                captureBrowserUrl(pkg)
+                guardBrowserNow(captureYoutube = true)
             }
         }
 
@@ -1152,6 +1166,7 @@ class GuardNestAccessibilityService : AccessibilityService() {
     }
 
     /** Converts a screenshot to a software bitmap and runs OCR on it. */
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun onShot(screenshot: ScreenshotResult, app: String, chatName: String) {
         val buffer = screenshot.hardwareBuffer
         try {
@@ -1294,16 +1309,15 @@ class GuardNestAccessibilityService : AccessibilityService() {
         return false
     }
 
-    /** Reads the browser's URL/omnibox field and records the host it shows. */
-    private fun captureBrowserUrl(pkg: String) {
+    /** Records a browser-tab YouTube video from the address already read by
+     *  the guard pass, so the URL bar is not walked a second time. */
+    private fun captureBrowserYoutube(addr: String) {
         val root = try {
             rootInActiveWindow
         } catch (_: Exception) {
             null
         } ?: return
         try {
-            val addr = readBrowserAddress(root, pkg) ?: return
-            if (!isEditingAddressBar()) enforceWebFilter(addr)
             maybeCaptureBrowserYoutube(root, addr)
         } catch (_: Exception) {
         }
@@ -1424,7 +1438,7 @@ class GuardNestAccessibilityService : AccessibilityService() {
     }
 
     /** Returns true while a browser is foreground (so the caller polls fast). */
-    private fun guardBrowserNow(): Boolean {
+    private fun guardBrowserNow(captureYoutube: Boolean = false): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) {
             WebHistoryStore.endVisit()
@@ -1443,9 +1457,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
             WebHistoryStore.recordVisit(addr)
             WebHistoryStore.recordSearch(addr)
             enforceWebFilter(addr)
+            if (captureYoutube) captureBrowserYoutube(addr)
         }
         // Also scan the page text for blocked keywords (throttled internally).
-        scanPageContent()
+        scanPageContent(addr)
         return true
     }
 
@@ -1624,6 +1639,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
 
     private var lastContentScan = 0L
 
+    /** Set by every browser accessibility event; the page-text walk only runs
+     *  while this is set, so a page the child is merely reading costs nothing. */
+    @Volatile private var browserContentDirty = true
+
     /**
      * Scans the browser's *visible page text* for unsafe content and bounces
      * out of the page if it matches ([ContentFilter]). This is content-based
@@ -1631,19 +1650,23 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * and complements the URL/host filter. Reads text across ALL windows — the
      * browser toolbar and the web page are separate windows, so reading only the
      * active window would miss the page's own text. Throttled for performance.
+     *
+     * [addr] is the address bar as the caller already read it (null when none).
      */
-    private fun scanPageContent() {
+    private fun scanPageContent(addr: String?) {
         val now = System.currentTimeMillis()
         if (now - lastContentScan < 250L) return
-        lastContentScan = now
         // Only scan an actually-loaded web page. When there's no clear host the
         // child is typing in the search bar / on a new-tab or suggestions view —
         // never block that. Also skip search-engine result pages (link lists).
-        val curHost = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
+        val curHost = hostOf(addr ?: "")
         if (curHost == null || WebFilter.isSearchEngine(curHost)) return
         // Reference and scripture sites discuss what this scan looks for, so a
         // vouched-for domain is not read at all.
         if (ContentFilter.isAllowedDomain(curHost)) return
+        if (!browserContentDirty) return
+        browserContentDirty = false
+        lastContentScan = now
         // Match each window's text independently so one text-heavy window can't
         // use up the character budget before the page's own window is scanned.
         var hit: String? = null
@@ -1667,18 +1690,16 @@ class GuardNestAccessibilityService : AccessibilityService() {
             )
         }
         val matched = hit ?: return
-        val host = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
+        val host = curHost
         val category = ContentFilter.categoryOf(matched)
-            ?: WebFilter.categoryHint(host ?: "")
+            ?: WebFilter.categoryHint(host)
             ?: WebFilter.REASON_CONTENT
         showBlockPage(host, "Hare Krishna, this website may not be safe for you")
-        if (host != null) {
-            WebHistoryStore.recordBlocked(host, category)
-        }
+        WebHistoryStore.recordBlocked(host, category)
         AlertLog.log(
             this, "blockedWebsite",
-            "Blocked ${host ?: "a page"} (unsafe content: \u201C$matched\u201D)",
-            throttleKey = "content:${host ?: matched}",
+            "Blocked $host (unsafe content: \u201C$matched\u201D)",
+            throttleKey = "content:$host",
             category = category,
         )
     }
@@ -1696,12 +1717,21 @@ class GuardNestAccessibilityService : AccessibilityService() {
         val pkg = ForegroundApp.packageName
         if (pkg.isEmpty() || !ForegroundApp.isBrowserForeground()) {
             lastFrameSig = 0L
+            staticFrames = 0
             return false
         }
         val now = System.currentTimeMillis()
         if (imgShotInFlight || now - lastImgShot < IMAGE_GUARD_MS) return true
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) return false // screen off — nothing to scan
+        // The result would be thrown away for these pages anyway (see
+        // blockOcrContent), so the screenshot and OCR are not paid for.
+        val host = hostOf(readAnyBrowserAddress(pkg) ?: "")
+        if (host == null || WebFilter.isSearchEngine(host) ||
+            ContentFilter.isAllowedDomain(host)
+        ) {
+            return true
+        }
         lastImgShot = now
         imgShotInFlight = true
         try {
@@ -1732,13 +1762,25 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * node-text scan. It only runs here (browser foreground) — never
      * system-wide.
      */
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun onImageShot(screenshot: ScreenshotResult) {
         val buffer = screenshot.hardwareBuffer
         val bmp: Bitmap? = try {
             val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
             val copy = hw?.copy(Bitmap.Config.ARGB_8888, false)
             hw?.recycle()
-            copy
+            // Page text is comfortably legible to the recogniser at this width,
+            // and it runs on a quarter of the pixels of a full 1080p frame.
+            if (copy != null && copy.width > OCR_MAX_WIDTH) {
+                val scaled = Bitmap.createScaledBitmap(
+                    copy, OCR_MAX_WIDTH,
+                    (copy.height.toLong() * OCR_MAX_WIDTH / copy.width).toInt(), true,
+                )
+                if (scaled !== copy) copy.recycle()
+                scaled
+            } else {
+                copy
+            }
         } catch (_: Exception) {
             null
         } finally {
@@ -1756,10 +1798,12 @@ class GuardNestAccessibilityService : AccessibilityService() {
         // page) so the costly text recognition runs only on new content.
         val sig = ImageContentFilter.signature(bmp)
         if (sig != 0L && sig == lastFrameSig) {
+            if (staticFrames < IMAGE_GUARD_MAX_SHIFT) staticFrames++
             bmp.recycle()
             imgShotInFlight = false
             return
         }
+        staticFrames = 0
         lastFrameSig = sig
 
         // OCR the rendered page and block on any unsafe word ([ContentFilter]).
@@ -1907,6 +1951,10 @@ class GuardNestAccessibilityService : AccessibilityService() {
          *  static page skips the OCR pass (see the frame signature), so this can
          *  stay responsive without a real battery cost. */
         const val IMAGE_GUARD_MS = 2_000L
+        // 2 s -> 4 s -> 8 s while nothing on screen changes.
+        const val IMAGE_GUARD_MAX_SHIFT = 2
+        const val IMAGE_GUARD_MAX_MS = IMAGE_GUARD_MS shl IMAGE_GUARD_MAX_SHIFT
+        const val OCR_MAX_WIDTH = 720
         /** How long a feed video must stay centred before it counts as watched
          *  — only videos actually watched (>30s), not scrolled past, are logged. */
         const val FEED_DWELL_MS = 30_000L
