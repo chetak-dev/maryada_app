@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../../widgets/temporary_access_card.dart';
+import '../../widgets/device_update_card.dart';
 
 import '../../data/app_update_repository.dart';
 import '../../data/db.dart';
@@ -310,10 +312,20 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                 AppSpacing.xxl,
               ),
               children: [
+                for (final device in devices)
+                  if (device.updatePending) ...[
+                    DeviceUpdateCard(device: device),
+                    const SizedBox(height: AppSpacing.md),
+                  ],
                 for (final device in erroring) ...[
                   _DeviceIssueCard(device: device),
                   const SizedBox(height: AppSpacing.md),
                 ],
+                for (final device in devices)
+                  if (device.temporaryAccessActive) ...[
+                    TemporaryAccessCard(device: device),
+                    const SizedBox(height: AppSpacing.md),
+                  ],
                 for (final device in devices)
                   if (device.missingFilterLists.isNotEmpty) ...[
                     _FilterListCard(device: device),

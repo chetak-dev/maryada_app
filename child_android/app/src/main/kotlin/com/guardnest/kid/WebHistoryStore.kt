@@ -340,8 +340,7 @@ object WebHistoryStore {
                     val o = arr.getJSONObject(i)
                     val at = o.optLong("at")
                     if (at < cutoff) continue
-                    val domain = o.optString("domain")
-                    if (domain.isEmpty()) continue
+                    val domain = normalize(o.optString("domain")) ?: continue
                     val s = Stat(domain, at)
                     s.totalMs = o.optLong("totalMs")
                     s.count = o.optInt("count")
@@ -370,12 +369,13 @@ object WebHistoryStore {
     internal fun parseSearch(raw: String): ParsedSearch? {
         val text = raw.trim()
         if (text.isEmpty() || text.contains(' ') || !text.contains('.')) return null
+        val address = WebAddress.parse(text) ?: return null
         val uri = try {
             URI(if (text.contains("://")) text else "https://$text")
         } catch (_: Exception) {
             return null
         }
-        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return null
+        val host = address.host.removePrefix("www.")
         val path = uri.path.orEmpty().lowercase()
         val params = uri.rawQuery.orEmpty().split('&')
             .mapNotNull { part ->
@@ -399,8 +399,8 @@ object WebHistoryStore {
                 "Startpage" to (params["query"] ?: params["q"])
             host == "qwant.com" -> "Qwant" to params["q"]
             host == "search.brave.com" -> "Brave" to params["q"]
-            host.endsWith("baidu.com") -> "Baidu" to params["wd"]
-            host.endsWith("ask.com") -> "Ask" to params["q"]
+            (host == "baidu.com" || host.endsWith(".baidu.com")) -> "Baidu" to params["wd"]
+            (host == "ask.com" || host.endsWith(".ask.com")) -> "Ask" to params["q"]
             WebFilter.isYandexHost(host) ->
                 "Yandex" to params["text"]
             (host == "youtube.com" || host.endsWith(".youtube.com")) && path == "/results" ->
@@ -420,15 +420,7 @@ object WebHistoryStore {
 
     /** Extracts a clean registrable host from a raw address-bar / domain string. */
     private fun normalize(raw: String): String? {
-        var s = raw.trim().lowercase()
-        if (s.isEmpty()) return null
-        // A search query (has spaces) or a placeholder is not a URL.
-        if (s.contains(' ')) return null
-        s = s.removePrefix("https://").removePrefix("http://")
-        s = s.substringBefore('/')
-        s = s.substringBefore('?').substringBefore('#')
-        s = s.substringBefore(':') // strip any port
-        s = s.removePrefix("www.")
+        var s = WebAddress.parse(raw)?.host?.removePrefix("www.") ?: return null
         // Strip only a couple of common "noise" subdomains, keeping the real
         // host so e.g. maryada.web.app stays intact (was collapsing to web.app).
         for (p in listOf("m.", "mobile.", "amp.")) {

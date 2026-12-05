@@ -9,14 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 
-/**
- * The standing reminder that Maryada isn't fully set up yet: it appears
- * whenever a required permission is missing and clears itself only once every
- * one has been granted. Tapping it opens the permission screen.
- *
- * Like [TempAccessNotice] it is deliberately unshakeable — ongoing, never
- * auto-cancelling, and re-posted the instant it's swiped away.
- */
+// Reminds the child to finish permission setup without restricting other apps.
 object SetupNotice {
 
     private const val CHANNEL_ID = "guardnest_setup"

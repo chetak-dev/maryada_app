@@ -1,178 +1,357 @@
 package com.guardnest.kid
 
+import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HttpsURLConnection
 
-/**
- * Remote self-update ("OTA"). The child fleet is unreachable after setup, so
- * updates are pushed from Firestore: a manifest doc gives the newest version
- * code and an APK URL. When a newer build is available, the app downloads it and
- * installs it via [PackageInstaller].
- *
- * On a **Device Owner** device the install is **silent** (no user tap needed) —
- * exactly what a hands-off family device needs. The APK must be signed with the
- * same release key as the installed app, or Android rejects the update.
- *
- * Firestore: `appConfig/kid` -> { enabled: Bool, versionCode: Number, url: String }.
- */
+// Server manifest: appConfig/kid -> enabled, versionCode, url, optional versionName.
 object AppUpdater {
-
     const val ACTION_INSTALL_RESULT = "com.guardnest.kid.UPDATE_INSTALL_RESULT"
+    internal const val EXTRA_TARGET_VERSION = "com.guardnest.kid.extra.UPDATE_TARGET_VERSION"
+    internal const val EXTRA_ATTEMPT_TOKEN = "com.guardnest.kid.extra.UPDATE_ATTEMPT_TOKEN"
 
-    /**
-     * e.g. "v1.0.0(24)" — the name people read plus the real versionCode, which
-     * is what actually decides whether an update applies. Showing the true
-     * number is the only way to tell which build a device is running.
-     */
+    private const val TAG = "AppUpdater"
+    private const val MAX_APK_BYTES = 100L * 1024 * 1024
+    private const val MAX_REDIRECTS = 5
+    private const val DOWNLOAD_TIMEOUT_MS = 15L * 60 * 1000
+    private val checking = AtomicBoolean(false)
+
+    enum class Stage { DOWNLOADING, INSTALLING }
+
+    /** [percent] is null when the server does not report the file size. */
+    data class Progress(val stage: Stage, val percent: Int?, val at: Long = SystemClock.elapsedRealtime())
+
+    @Volatile internal var progress: Progress? = null
+
+    // A lost installer result must not leave the screen saying "installing" forever.
+    private const val INSTALL_DISPLAY_MS = 15L * 60 * 1000
+
+    fun currentProgress(): Progress? = progress?.takeIf {
+        it.stage == Stage.DOWNLOADING || SystemClock.elapsedRealtime() - it.at < INSTALL_DISPLAY_MS
+    }
+
+    // OTA compares the monotonic package code, not the per-release display revision.
     fun versionLabel(ctx: Context): String = try {
         val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.longVersionCode
-        } else {
-            @Suppress("DEPRECATION") info.versionCode.toLong()
-        }
-        "v${info.versionName}($code)"
+        "v${info.versionName}(${BuildConfig.RELEASE_REVISION})"
     } catch (_: Exception) {
         ""
     }
 
-    @Volatile
-    private var checking = false
-
-    /** Current installed version code. */
-    private fun currentVersion(ctx: Context): Long {
-        return try {
-            val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                info.longVersionCode
-            } else {
-                @Suppress("DEPRECATION") info.versionCode.toLong()
-            }
-        } catch (_: Exception) {
-            Long.MAX_VALUE // if we can't read our own version, never "update"
-        }
+    internal fun currentVersion(ctx: Context): Long? = try {
+        versionCode(ctx.packageManager.getPackageInfo(ctx.packageName, 0))
+    } catch (error: Exception) {
+        Log.w(TAG, "Cannot read the installed app version", error)
+        null
     }
 
-    /** What a manual "check for update" ended up doing. */
     enum class CheckResult { UP_TO_DATE, DOWNLOADING, BUSY, FAILED }
 
-    /**
-     * Reads the update manifest and, if a newer build is published, downloads
-     * and installs it on a background thread. Safe to call repeatedly; ignores
-     * overlapping calls.
-     */
-    fun checkAndUpdate(ctx: Context) = checkAndUpdate(ctx, null)
+    // The existing service calls this overload; ordinary devices only get a reminder.
+    fun checkAndUpdate(ctx: Context) = checkInBackground(ctx)
 
-    /**
-     * As [checkAndUpdate], but reports back on the main thread so a parent who
-     * asked for the check is told whether anything is happening. Waiting up to
-     * three hours for the background check to notice a published build was the
-     * only way to take an update before.
-     */
-    fun checkAndUpdate(ctx: Context, onResult: ((CheckResult) -> Unit)?) {
+    fun checkInBackground(ctx: Context) = check(ctx, manual = false, onResult = null)
+
+    // Only an explicit user action should call this overload, even with a null callback.
+    fun checkAndUpdate(ctx: Context, onResult: ((CheckResult) -> Unit)?) = check(ctx, manual = true, onResult = onResult)
+
+    internal fun hasActiveWork(): Boolean = checking.get()
+
+    internal fun isDeviceOwner(ctx: Context): Boolean = try {
+        (ctx.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager)
+            ?.isDeviceOwnerApp(ctx.packageName) == true
+    } catch (error: Exception) {
+        Log.w(TAG, "Cannot determine device-owner status", error)
+        false
+    }
+
+    private fun check(ctx: Context, manual: Boolean, onResult: ((CheckResult) -> Unit)?) {
+        val app = ctx.applicationContext
         val report: (CheckResult) -> Unit = { result ->
-            if (onResult != null) {
-                android.os.Handler(android.os.Looper.getMainLooper())
-                    .post { onResult(result) }
-            }
+            if (onResult != null) Handler(Looper.getMainLooper()).post { onResult(result) }
         }
-        if (checking) {
+        UpdateReminder.sync(app)
+        if (!checking.compareAndSet(false, true)) {
             report(CheckResult.BUSY)
             return
         }
-        checking = true
-        FirebaseFirestore.getInstance()
-            .collection("appConfig").document("kid")
-            .get()
-            .addOnSuccessListener { doc ->
-                try {
-                    if (doc == null || !doc.exists() ||
-                        doc.getBoolean("enabled") == false
-                    ) {
-                        checking = false
-                        report(CheckResult.UP_TO_DATE)
-                        return@addOnSuccessListener
-                    }
-                    val latest = (doc.get("versionCode") as? Number)?.toLong() ?: 0L
-                    val url = (doc.getString("url"))?.takeIf { it.startsWith("https://") }
-                    if (url == null || latest <= currentVersion(ctx)) {
-                        checking = false
-                        report(CheckResult.UP_TO_DATE)
-                        return@addOnSuccessListener
-                    }
-                    report(CheckResult.DOWNLOADING)
-                    Thread {
-                        try {
-                            downloadAndInstall(ctx, url)
-                        } catch (_: Exception) {
-                        } finally {
-                            checking = false
-                        }
-                    }.apply { isDaemon = true }.start()
-                } catch (_: Exception) {
-                    checking = false
-                    report(CheckResult.FAILED)
-                }
-            }
-            .addOnFailureListener {
-                checking = false
+        val checkFailed: (Exception) -> Unit = { error ->
+            try {
+                UpdateReminder.checkFailed(app, error)
+            } catch (storageError: Exception) {
+                Log.e(TAG, "Could not persist the failed update check", storageError)
+            } finally {
+                checking.set(false)
+                UpdateReminder.sync(app)
                 report(CheckResult.FAILED)
             }
-    }
-
-    private fun downloadAndInstall(ctx: Context, url: String) {
-        val apk = File(ctx.cacheDir, "guardnest-update.apk")
-        // Download (HTTPS only) to the cache dir.
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 30_000
-            readTimeout = 60_000
-            instanceFollowRedirects = true
         }
         try {
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) return
-            conn.inputStream.use { input ->
-                apk.outputStream().use { output -> input.copyTo(output) }
+            if (!UpdateReminder.claimCheck(app, manual)) {
+                checking.set(false)
+                return
             }
-        } finally {
-            conn.disconnect()
+            FirebaseFirestore.getInstance().collection("appConfig").document("kid").get(Source.SERVER)
+                .addOnSuccessListener { doc ->
+                    try {
+                        if (doc.metadata.isFromCache || doc.metadata.hasPendingWrites()) {
+                            throw IOException("The update manifest is not server-confirmed")
+                        }
+                        if (!doc.exists()) throw IOException("The update manifest is missing")
+                        val enabled = doc.get("enabled")
+                        if (enabled == false) {
+                            UpdateReminder.disable(app)
+                            checking.set(false)
+                            UpdateReminder.sync(app)
+                            report(CheckResult.UP_TO_DATE)
+                            return@addOnSuccessListener
+                        }
+                        if (enabled != null && enabled !is Boolean) throw IOException("Invalid update enabled flag")
+                        val number = doc.get("versionCode") as? Number ?: throw IOException("Missing update version code")
+                        val version = number.toLong()
+                        if (version <= 0 || number.toDouble() != version.toDouble()) throw IOException("Invalid update version code")
+                        val url = httpsUrl(doc.getString("url") ?: throw IOException("Missing APK URL")).toExternalForm()
+                        val label = listOf(doc.get("versionName"), doc.get("name"))
+                            .filterIsInstance<String>().firstOrNull { it.isNotBlank() }
+                        val target = UpdateReminder.publish(app, version, url, label)
+                        UpdateReminder.sync(app)
+                        if (target == null) {
+                            checking.set(false)
+                            report(CheckResult.UP_TO_DATE)
+                            return@addOnSuccessListener
+                        }
+                        if (!manual && !isDeviceOwner(app)) {
+                            checking.set(false)
+                            return@addOnSuccessListener
+                        }
+                        val attempt = UpdateReminder.beginAttempt(app, target, automatic = !manual)
+                        if (attempt == null) {
+                            checking.set(false)
+                            report(CheckResult.BUSY)
+                            return@addOnSuccessListener
+                        }
+                        val worker = Thread({
+                            try {
+                                val installer = app.packageManager.packageInstaller
+                                if (attempt.previousSessionId >= 0 && installer.getSessionInfo(attempt.previousSessionId) != null) {
+                                    installer.abandonSession(attempt.previousSessionId)
+                                }
+                                val apk = downloadApk(app, attempt)
+                                progress = Progress(Stage.INSTALLING, null)
+                                installApk(app, apk, attempt)
+                            } catch (error: Exception) {
+                                progress = null
+                                try {
+                                    UpdateReminder.attemptFailed(app, attempt, error)
+                                } catch (storageError: Exception) {
+                                    Log.e(TAG, "Could not persist the failed update attempt", storageError)
+                                }
+                                report(CheckResult.FAILED)
+                            } finally {
+                                checking.set(false)
+                                UpdateReminder.sync(app)
+                            }
+                        }, "guardnest-update").apply { isDaemon = true }
+                        UpdateReminder.sync(app)
+                        report(CheckResult.DOWNLOADING)
+                        try {
+                            worker.start()
+                        } catch (error: Exception) {
+                            UpdateReminder.attemptFailed(app, attempt, error)
+                            throw error
+                        }
+                    } catch (error: Exception) {
+                        checkFailed(error)
+                    }
+                }
+                .addOnFailureListener { checkFailed(it) }
+        } catch (error: Exception) {
+            checkFailed(error)
         }
-        if (apk.length() <= 0L) return
-        installApk(ctx, apk)
     }
 
-    /**
-     * Installs the downloaded APK. On Device Owner this commits silently; on a
-     * non-owner device the system would need the user to confirm (handled, best
-     * effort, by [UpdateInstallReceiver]).
-     */
-    private fun installApk(ctx: Context, apk: File) {
-        val installer = ctx.packageManager.packageInstaller
-        val params = PackageInstaller.SessionParams(
-            PackageInstaller.SessionParams.MODE_FULL_INSTALL
-        ).apply { setAppPackageName(ctx.packageName) }
-
-        val sessionId = installer.createSession(params)
-        installer.openSession(sessionId).use { session ->
-            apk.inputStream().use { input ->
-                session.openWrite("guardnest_update", 0, apk.length()).use { out ->
-                    input.copyTo(out)
-                    session.fsync(out)
+    private fun downloadApk(ctx: Context, attempt: UpdateReminder.Attempt): File {
+        val target = attempt.target
+        requireNewerVersion(ctx, target.versionCode)
+        progress = Progress(Stage.DOWNLOADING, 0)
+        val directory = File(ctx.cacheDir, "guardnest-updates")
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Cannot create the APK cache")
+        val apk = File(directory, "update-${target.versionCode}.apk")
+        if (apk.exists()) {
+            try {
+                validateApk(ctx, apk, target.versionCode)
+                return apk
+            } catch (error: Exception) {
+                Log.w(TAG, "Discarding an invalid cached APK", error)
+                if (!apk.delete()) throw IOException("Cannot remove the invalid cached APK", error)
+            }
+        }
+        val partial = File(directory, "update-${target.versionCode}.partial.apk")
+        directory.listFiles()?.filter { it != apk }?.forEach {
+            if (!it.delete()) Log.w(TAG, "Could not remove obsolete APK cache entry ${it.name}")
+        }
+        var url = httpsUrl(target.url)
+        val startedAt = SystemClock.elapsedRealtime()
+        try {
+            for (redirect in 0..MAX_REDIRECTS) {
+                ensureAttempt(ctx, attempt, startedAt)
+                val connection = (url.openConnection() as HttpsURLConnection).apply {
+                    connectTimeout = 30_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = false
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                try {
+                    val response = connection.responseCode
+                    if (response in listOf(301, 302, 303, 307, 308)) {
+                        if (redirect == MAX_REDIRECTS) throw IOException("Too many APK redirects")
+                        val location = connection.getHeaderField("Location") ?: throw IOException("Missing APK redirect location")
+                        url = httpsUrl(URL(url, location).toExternalForm())
+                        continue
+                    }
+                    if (response != HttpURLConnection.HTTP_OK) throw IOException("APK download failed (HTTP $response)")
+                    val expectedBytes = connection.contentLengthLong
+                    if (expectedBytes == 0L || expectedBytes > MAX_APK_BYTES) throw IOException("APK size is invalid or exceeds 100 MiB")
+                    if (expectedBytes < 0) progress = Progress(Stage.DOWNLOADING, null)
+                    connection.inputStream.use { input ->
+                        FileOutputStream(partial).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var total = 0L
+                            var shown = 0
+                            while (true) {
+                                ensureAttempt(ctx, attempt, startedAt)
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                total += count
+                                if (total > MAX_APK_BYTES) throw IOException("APK exceeds 100 MiB")
+                                output.write(buffer, 0, count)
+                                if (expectedBytes > 0) {
+                                    val percent = (total * 100 / expectedBytes).toInt().coerceIn(0, 100)
+                                    if (percent != shown) {
+                                        shown = percent
+                                        progress = Progress(Stage.DOWNLOADING, percent)
+                                    }
+                                }
+                            }
+                            if (total == 0L || (expectedBytes >= 0 && total != expectedBytes)) throw IOException("APK download is incomplete")
+                            output.fd.sync()
+                        }
+                    }
+                    validateApk(ctx, partial, target.versionCode)
+                    if (!partial.renameTo(apk)) throw IOException("Cannot finalize the cached APK")
+                    return apk
+                } finally {
+                    connection.disconnect()
                 }
             }
-            val intent = android.content.Intent(ACTION_INSTALL_RESULT).setPackage(ctx.packageName)
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                android.app.PendingIntent.FLAG_MUTABLE or
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            } else {
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pending = android.app.PendingIntent.getBroadcast(ctx, sessionId, intent, flags)
-            session.commit(pending.intentSender)
+            throw IOException("APK redirect limit exceeded")
+        } finally {
+            if (partial.exists() && !partial.delete()) Log.w(TAG, "Could not remove an incomplete APK")
         }
+    }
+
+    private fun ensureAttempt(ctx: Context, attempt: UpdateReminder.Attempt, startedAt: Long) {
+        if (SystemClock.elapsedRealtime() - startedAt >= DOWNLOAD_TIMEOUT_MS) throw IOException("APK download timed out")
+        if (!UpdateReminder.isCurrentAttempt(ctx, attempt)) throw IOException("The update attempt was superseded")
+    }
+
+    private fun validateApk(ctx: Context, apk: File, expectedVersion: Long) {
+        if (!apk.isFile || apk.length() <= 0 || apk.length() > MAX_APK_BYTES) throw IOException("Invalid APK size")
+        val info = ctx.packageManager.getPackageArchiveInfo(apk.absolutePath, 0) ?: throw IOException("Cannot read the APK package")
+        if (info.packageName != ctx.packageName) throw IOException("APK package does not match this app")
+        if (versionCode(info) != expectedVersion) throw IOException("APK version does not match the published version")
+        // PackageInstaller performs the final signing-certificate and platform checks.
+    }
+
+    private fun requireNewerVersion(ctx: Context, expectedVersion: Long) {
+        val installed = currentVersion(ctx) ?: throw IOException("Cannot read the installed app version")
+        if (!UpdateReminderPolicy.isUpdateAvailable(installed, expectedVersion)) throw IOException("APK is not newer than the installed app")
+    }
+
+    private fun installApk(ctx: Context, apk: File, attempt: UpdateReminder.Attempt) {
+        validateApk(ctx, apk, attempt.target.versionCode)
+        requireNewerVersion(ctx, attempt.target.versionCode)
+        if (!UpdateReminder.isCurrentAttempt(ctx, attempt)) throw IOException("The update attempt was superseded")
+        val owner = isDeviceOwner(ctx)
+        if (attempt.automatic && !owner) throw IOException("Automatic installation requires device-owner status")
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(ctx.packageName)
+            setSize(apk.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(if (owner) PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                    else PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+            }
+        }
+        val sessionId = installer.createSession(params)
+        var committed = false
+        try {
+            // Record the session before streaming so an interrupted write can be abandoned later.
+            UpdateReminder.sessionReady(ctx, attempt, sessionId)
+            installer.openSession(sessionId).use { session ->
+                apk.inputStream().use { input ->
+                    session.openWrite("guardnest_update", 0, apk.length()).use { output ->
+                        input.copyTo(output)
+                        session.fsync(output)
+                    }
+                }
+                val intent = Intent(ctx, UpdateInstallReceiver::class.java).apply {
+                    action = ACTION_INSTALL_RESULT
+                    putExtra(EXTRA_TARGET_VERSION, attempt.target.versionCode)
+                    putExtra(EXTRA_ATTEMPT_TOKEN, attempt.token)
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val pending = PendingIntent.getBroadcast(ctx, sessionId, intent, flags)
+                if (!UpdateReminder.isCurrentAttempt(ctx, attempt) || (attempt.automatic && !isDeviceOwner(ctx))) {
+                    throw IOException("The update attempt is no longer authorized")
+                }
+                session.commit(pending.intentSender)
+                committed = true
+            }
+        } catch (error: Exception) {
+            if (!committed) throw error
+            Log.w(TAG, "Install committed; waiting for its result despite a session-close error", error)
+        } finally {
+            if (!committed) {
+                try {
+                    installer.abandonSession(sessionId)
+                } catch (error: Exception) {
+                    Log.w(TAG, "Could not abandon the uncommitted install session", error)
+                }
+            }
+        }
+    }
+
+    private fun httpsUrl(value: String): URL {
+        val url = URL(value)
+        if (!url.protocol.equals("https", ignoreCase = true) || url.host.isBlank() || url.userInfo != null) {
+            throw IOException("APK URLs and redirects must use HTTPS without embedded credentials")
+        }
+        return url
+    }
+
+    private fun versionCode(info: PackageInfo): Long = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.longVersionCode
+    } else {
+        @Suppress("DEPRECATION")
+        info.versionCode.toLong()
     }
 }

@@ -18,6 +18,8 @@ class ContentFilterTest {
     fun clearKeywords() {
         ContentFilter.parentKeywords = emptySet()
         ContentFilter.backendKeywords = emptySet()
+        ContentFilter.allowedDomains = emptySet()
+        ContentFilter.backendByCategory = emptyMap()
     }
 
     @Test
@@ -70,8 +72,8 @@ class ContentFilterTest {
     }
 
     @Test
-    fun `too little text falls back to the distinct-term rule`() {
-        assertNotNull(ContentFilter.match("free porn and live sex"))
+    fun `a tiny weak-keyword fragment does not decide a whole page`() {
+        assertNull(ContentFilter.match("casino and poker"))
     }
 
     @Test
@@ -91,8 +93,11 @@ class ContentFilterTest {
 
     @Test
     fun `two distinct weak phrases block`() {
-        val hit = ContentFilter.match("self harm and thinspo forums")
-        assertEquals("self harm", hit)
+        val hit = ContentFilter.match(
+            "casino and poker games are available here every day with new games " +
+                "on offer for returning visitors to play tonight"
+        )
+        assertEquals("casino", hit)
     }
 
     @Test
@@ -110,11 +115,11 @@ class ContentFilterTest {
     // ---- word-boundary matching, used for chat + video titles ----
 
     @Test
-    fun `substring matching would misfire but word matching does not`() {
+    fun `page and message matching both reject embedded word matches`() {
         ContentFilter.parentKeywords = setOf("ass")
         // The whole point: a child writing about their class must never be
         // reported to their parent for it.
-        assertEquals("ass", ContentFilter.match("i am late for class"))
+        assertNull(ContentFilter.match("i am late for class"))
         assertNull(ContentFilter.matchWords("i am late for class"))
     }
 

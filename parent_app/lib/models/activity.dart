@@ -15,6 +15,8 @@ enum AlertType {
   appInstalled,
   vpnActive,
   deviceSilent,
+  safeBrowsingDisabled,
+  updatePending,
   unknown,
 }
 
@@ -28,6 +30,8 @@ AlertType alertTypeFromId(String? id) => switch (id) {
   'appInstalled' => AlertType.appInstalled,
   'vpnActive' => AlertType.vpnActive,
   'deviceSilent' => AlertType.deviceSilent,
+  'safeBrowsingDisabled' => AlertType.safeBrowsingDisabled,
+  'updatePending' => AlertType.updatePending,
   'tamper' || 'protectionOff' || 'protection_disabled' || 'secureModeOn' =>
     AlertType.tamper,
   _ => AlertType.unknown,
@@ -56,6 +60,8 @@ extension AlertTypeUi on AlertType {
     AlertType.appInstalled => 'appInstalled',
     AlertType.vpnActive => 'vpnActive',
     AlertType.deviceSilent => 'deviceSilent',
+    AlertType.safeBrowsingDisabled => 'safeBrowsingDisabled',
+    AlertType.updatePending => 'updatePending',
     AlertType.unknown => 'unknown',
   };
 
@@ -68,6 +74,8 @@ extension AlertTypeUi on AlertType {
     AlertType.appInstalled => 'New app installed',
     AlertType.vpnActive => 'VPN turned on',
     AlertType.deviceSilent => 'Device not reporting',
+    AlertType.safeBrowsingDisabled => 'Safe Browsing is off',
+    AlertType.updatePending => 'App update pending',
     AlertType.unknown => 'Alert',
   };
 
@@ -80,6 +88,8 @@ extension AlertTypeUi on AlertType {
     AlertType.appInstalled => Icons.install_mobile_rounded,
     AlertType.vpnActive => Icons.vpn_lock_rounded,
     AlertType.deviceSilent => Icons.cloud_off_rounded,
+    AlertType.safeBrowsingDisabled => Icons.gpp_bad_rounded,
+    AlertType.updatePending => Icons.system_update_rounded,
     AlertType.unknown => Icons.notifications_rounded,
   };
 
@@ -92,6 +102,8 @@ extension AlertTypeUi on AlertType {
     AlertType.appInstalled => AppColors.warning,
     AlertType.vpnActive => AppColors.danger,
     AlertType.deviceSilent => AppColors.danger,
+    AlertType.safeBrowsingDisabled => AppColors.danger,
+    AlertType.updatePending => AppColors.warning,
     AlertType.unknown => AppColors.info,
   };
 
@@ -102,6 +114,8 @@ extension AlertTypeUi on AlertType {
       this == AlertType.tamper ||
       this == AlertType.appInstalled ||
       this == AlertType.vpnActive ||
+      this == AlertType.safeBrowsingDisabled ||
+      this == AlertType.updatePending ||
       this == AlertType.deviceSilent;
 
   /// The website was stopped; a message or a video had already been seen by the
@@ -164,6 +178,29 @@ List<Alert> silentDeviceAlerts(List<Child> kids, {DateTime? now}) {
   }
   return out;
 }
+
+List<Alert> currentProtectionAlerts(List<Child> kids, {required bool safeBrowsingEnabled}) => [
+  for (final child in kids)
+    if (child.paired) ...[
+      if (!safeBrowsingEnabled)
+        Alert(AlertType.safeBrowsingDisabled,
+            'Site admin disabled automatic website protection. Your child is not protected by Safe Browsing on devices using this policy.',
+            'currently off', childId: child.id),
+      if (safeBrowsingEnabled)
+        for (final device in child.devices)
+          if (device.safeBrowsingEnabled == false)
+            Alert(AlertType.safeBrowsingDisabled,
+                '${device.label} last reported Safe Browsing OFF and has not yet confirmed the enabled policy.',
+                device.lastSeenLabel, childId: child.id, deviceName: device.label),
+      for (final device in child.devices)
+        if (device.updatePending)
+          Alert(AlertType.updatePending,
+              '${device.label} still needs ${device.updateAvailableLabel.isEmpty ? 'build ${device.updateAvailableVersionCode}' : device.updateAvailableLabel}. '
+              'Ask the child to tap the update reminder and approve installation.',
+              device.updatePendingSince == null ? 'pending' : timeAgo(device.updatePendingSince!),
+              childId: child.id, deviceName: device.label),
+    ],
+];
 
 /// One day's total screen time (minutes) for the weekly bar chart.
 class DailyUsage {

@@ -3,140 +3,131 @@ package com.guardnest.kid
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadLocalRandom
 
-/**
- * Asks a family-safe resolver ([FamilyDns]) whether it would serve a host.
- *
- * The on-device lists can only name sites somebody has already catalogued.
- * These resolvers classify adult content across the whole web, so a host that
- * passed every local list is checked against them too — one small UDP query,
- * off the main thread, remembered per host. A refusal is reported back so the
- * caller can block the page exactly as it would for a local hit.
- *
- * Fail-open by design: no answer (offline, UDP blocked) is "not refused", and
- * is remembered only briefly so a captive network doesn't cost a query per
- * page for the rest of the day.
- */
 object FamilyDnsCheck {
 
     enum class Verdict { REFUSED, ALLOWED, UNKNOWN }
 
-    private class Entry(val verdict: Verdict, val at: Long)
-
-    private const val MAX_ENTRIES = 3000
-    private const val REFUSED_TTL_MS = 24L * 60 * 60 * 1000
-    private const val ALLOWED_TTL_MS = 6L * 60 * 60 * 1000
-    private const val UNKNOWN_TTL_MS = 10L * 60 * 1000
-    private const val TIMEOUT_MS = 1500
-
-    private val lock = Any()
-    private val cache = object : LinkedHashMap<String, Entry>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?) =
-            size > MAX_ENTRIES
-    }
-    private val inFlight = HashSet<String>()
-    private val executor = Executors.newSingleThreadExecutor { r ->
+    private const val TIMEOUT_MS = 1000
+    private val executor = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "maryada-dns").apply { isDaemon = true }
     }
+    private val checks = Checks(
+        clock = { System.nanoTime() / 1_000_000L },
+        execute = { executor.execute(it) },
+        lookup = { resolve(it) },
+    )
 
-    /** The remembered verdict for [host], or null if it must be looked up. */
-    fun cached(host: String): Verdict? {
-        val now = System.currentTimeMillis()
-        synchronized(lock) {
-            val e = cache[host] ?: return null
-            val ttl = when (e.verdict) {
-                Verdict.REFUSED -> REFUSED_TTL_MS
-                Verdict.ALLOWED -> ALLOWED_TTL_MS
-                Verdict.UNKNOWN -> UNKNOWN_TTL_MS
-            }
-            if (now - e.at > ttl) {
-                cache.remove(host)
-                return null
-            }
-            return e.verdict
+    fun check(host: String, network: String, post: (Runnable) -> Unit, onRefused: () -> Unit) =
+        checks.check(host, network, post, onRefused)
+
+    internal fun resolve(
+        host: String,
+        lookup: (String, List<String>) -> FamilyDns.Answer = ::queryProvider,
+    ): Verdict {
+        val primary = lookup(host, FamilyDns.CLOUDFLARE_FAMILY)
+        if (primary == FamilyDns.Answer.RESOLVED) return Verdict.ALLOWED
+        if (primary == FamilyDns.Answer.UNKNOWN) return Verdict.UNKNOWN
+        if (lookup(host, FamilyDns.UNFILTERED) != FamilyDns.Answer.RESOLVED) return Verdict.UNKNOWN
+        return when (lookup(host, FamilyDns.CLEANBROWSING_FAMILY)) {
+            FamilyDns.Answer.NAME_NOT_FOUND, FamilyDns.Answer.SINKHOLE -> Verdict.REFUSED
+            else -> Verdict.UNKNOWN
         }
     }
 
-    /**
-     * Resolves [host] in the background and calls [onRefused] (on the calling
-     * thread's behalf, via [post]) only when a family resolver refuses it.
-     * Repeated calls for a host already being checked are dropped.
-     */
-    fun check(host: String, post: (Runnable) -> Unit, onRefused: () -> Unit) {
-        if (host.isEmpty() || isIpLiteral(host)) return
-        when (cached(host)) {
-            Verdict.REFUSED -> { post(Runnable { onRefused() }); return }
-            Verdict.ALLOWED, Verdict.UNKNOWN -> return
-            null -> {}
-        }
-        synchronized(lock) { if (!inFlight.add(host)) return }
-        executor.execute {
-            val verdict = try {
-                resolve(host)
-            } catch (_: Throwable) {
-                Verdict.UNKNOWN
-            }
-            synchronized(lock) {
-                cache[host] = Entry(verdict, System.currentTimeMillis())
-                inFlight.remove(host)
-            }
-            if (verdict == Verdict.REFUSED) post(Runnable { onRefused() })
-        }
-    }
-
-    /** One query per upstream until one answers; refusal per [FamilyDns]. */
-    internal fun resolve(host: String): Verdict {
-        val query = buildQuery(host) ?: return Verdict.UNKNOWN
-        for (ip in FamilyDns.UPSTREAMS) {
+    private fun queryProvider(host: String, servers: List<String>): FamilyDns.Answer {
+        for (ip in servers) {
+            val query = buildQuery(host) ?: return FamilyDns.Answer.UNKNOWN
             val socket = try { DatagramSocket() } catch (_: Exception) { continue }
             try {
+                socket.connect(InetAddress.getByName(ip), 53)
                 socket.soTimeout = TIMEOUT_MS
-                socket.send(DatagramPacket(query, query.size, InetAddress.getByName(ip), 53))
-                val buf = ByteArray(1500)
+                socket.send(DatagramPacket(query, query.size))
+                val buf = ByteArray(4096)
                 val resp = DatagramPacket(buf, buf.size)
                 socket.receive(resp)
-                val reply = buf.copyOfRange(0, resp.length)
-                // Mismatched id or a server error: try the next resolver.
-                if (reply.size < 12 || reply[0] != query[0] || reply[1] != query[1]) continue
-                val rcode = reply[3].toInt() and 0x0F
-                if (rcode != 0 && rcode != 3) continue
-                return if (FamilyDns.isFilteredReply(reply)) Verdict.REFUSED else Verdict.ALLOWED
+                val answer = FamilyDns.classifyReply(query, buf.copyOf(resp.length))
+                if (answer != FamilyDns.Answer.UNKNOWN) return answer
             } catch (_: Exception) {
-                // Timeout or network error: next resolver.
+                // Network failure is uncertainty, not a content classification.
             } finally {
-                try { socket.close() } catch (_: Exception) {}
+                socket.close()
             }
         }
-        return Verdict.UNKNOWN
+        return FamilyDns.Answer.UNKNOWN
     }
 
-    /** A standard recursive A query for [host]; null if the name is malformed. */
     internal fun buildQuery(host: String): ByteArray? {
-        val labels = host.trim().trimEnd('.').split('.')
-        if (labels.any { it.isEmpty() || it.length > 63 }) return null
+        val normalized = WebAddress.normalizeHost(host) ?: return null
         val id = ThreadLocalRandom.current().nextInt(0x10000)
-        val out = ArrayList<Byte>(12 + host.length + 6)
-        out.add((id shr 8).toByte()); out.add(id.toByte())
-        out.add(0x01); out.add(0x00)            // RD
-        out.add(0); out.add(1)                  // QDCOUNT
-        out.add(0); out.add(0); out.add(0); out.add(0); out.add(0); out.add(0)
-        for (label in labels) {
-            out.add(label.length.toByte())
-            for (ch in label) out.add(ch.code.toByte())
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf((id shr 8).toByte(), id.toByte(), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        for (label in normalized.split('.')) {
+            out.write(label.length)
+            out.write(label.toByteArray(Charsets.US_ASCII))
         }
-        out.add(0)
-        out.add(0); out.add(1)                  // A
-        out.add(0); out.add(1)                  // IN
+        out.write(byteArrayOf(0, 0, 1, 0, 1))
         return out.toByteArray()
     }
 
-    private fun isIpLiteral(host: String): Boolean =
-        host.all { it.isDigit() || it == '.' } || host.contains(':')
+    internal class Checks(
+        private val clock: () -> Long,
+        private val execute: (Runnable) -> Unit,
+        private val lookup: (String) -> Verdict,
+    ) {
+        private data class Entry(val verdict: Verdict, val until: Long)
+        private val lock = Any()
+        private val cache = object : LinkedHashMap<String, Entry>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?) = size > 512
+        }
+        private val inFlight = HashSet<Pair<Long, String>>()
+        private var network: String? = null
+        private var generation = 0L
 
-    internal fun resetForTest() = synchronized(lock) {
-        cache.clear()
-        inFlight.clear()
+        fun check(rawHost: String, networkKey: String, post: (Runnable) -> Unit, onRefused: () -> Unit) {
+            val host = WebAddress.normalizeHost(rawHost) ?: return
+            if (host.all { it.isDigit() || it == '.' }) return
+            val token: Long
+            val remembered: Verdict?
+            synchronized(lock) {
+                if (networkKey != network) {
+                    generation++
+                    network = networkKey
+                    cache.clear()
+                }
+                token = generation
+                val entry = cache[host]
+                remembered = entry?.takeIf { it.until > clock() }?.verdict
+                if (remembered == null && (inFlight.size >= 8 || !inFlight.add(token to host))) return
+            }
+            fun deliver() = post(Runnable {
+                if (synchronized(lock) { generation == token }) onRefused()
+            })
+            if (remembered != null) {
+                if (remembered == Verdict.REFUSED) deliver()
+                return
+            }
+            try {
+                execute(Runnable {
+                    val verdict = try { lookup(host) } catch (_: Exception) { Verdict.UNKNOWN }
+                    val ttl = when (verdict) {
+                        Verdict.REFUSED -> 5 * 60_000L
+                        Verdict.ALLOWED -> 15 * 60_000L
+                        Verdict.UNKNOWN -> 30_000L
+                    }
+                    val current = synchronized(lock) {
+                        inFlight.remove(token to host)
+                        if (generation == token) cache[host] = Entry(verdict, clock() + ttl)
+                        generation == token
+                    }
+                    if (current && verdict == Verdict.REFUSED) deliver()
+                })
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                synchronized(lock) { inFlight.remove(token to host) }
+            }
+        }
     }
 }

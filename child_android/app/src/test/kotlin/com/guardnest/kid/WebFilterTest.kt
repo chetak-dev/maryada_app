@@ -24,6 +24,7 @@ class WebFilterTest {
             allowIncognito = false,
         )
         WebFilter.updateSites(emptySet())
+        ContentFilter.allowedDomains = emptySet()
     }
 
     private fun enable(vararg sites: String) {
@@ -37,9 +38,22 @@ class WebFilterTest {
     }
 
     @Test
-    fun `nothing is blocked while the filter is off`() {
+    fun `trusted domains override explicit site blocks but not similar names`() {
+        enable("example.org", "notexample.org")
+        ContentFilter.allowedDomains = setOf("https://www.example.org/path")
+        assertFalse(WebFilter.isBlocked("example.org"))
+        assertFalse(WebFilter.isBlocked("news.example.org"))
+        assertTrue(WebFilter.isBlocked("notexample.org"))
+        assertFalse(ContentFilter.isAllowedDomain("example.org.attacker.net"))
+        ContentFilter.allowedDomains = emptySet()
+        assertTrue(WebFilter.isBlocked("example.org"))
+    }
+
+    @Test
+    fun `explicit parent website blocks remain when automatic Safe Browsing is off`() {
         WebFilter.updateSites(setOf("example.com"))
-        assertFalse(WebFilter.isBlocked("example.com"))
+        assertTrue(WebFilter.isBlocked("example.com"))
+        assertFalse(WebFilter.isBlocked("unlisted.example"))
     }
 
     @Test
@@ -95,8 +109,8 @@ class WebFilterTest {
     }
 
     @Test
-    fun `browser lock follows only the explicit flag`() {
-        assertFalse(WebFilter.shouldLockOtherBrowsers())
+    fun `Chrome-only browser access is independent of website filtering`() {
+        assertTrue(WebFilter.shouldLockOtherBrowsers())
 
         WebFilter.updatePolicy(
             enabled = false,
@@ -105,18 +119,16 @@ class WebFilterTest {
         )
         assertTrue(WebFilter.shouldLockOtherBrowsers())
 
-        // Safe browsing is permanently on, so tying the browser lock to it
-        // blocked every other browser on every device.
         WebFilter.updatePolicy(
             enabled = true,
             blockOtherBrowsers = false,
             categories = emptySet(),
         )
-        assertFalse(WebFilter.shouldLockOtherBrowsers())
+        assertTrue(WebFilter.shouldLockOtherBrowsers())
     }
 
     @Test
-    fun `approved browser falls back to chrome`() {
+    fun `legacy approved browser settings cannot replace Chrome`() {
         assertEquals(WebFilter.DEFAULT_BROWSER, WebFilter.effectiveApprovedBrowser())
 
         WebFilter.updatePolicy(
@@ -133,7 +145,7 @@ class WebFilterTest {
             categories = emptySet(),
             approvedBrowser = "org.mozilla.firefox",
         )
-        assertEquals("org.mozilla.firefox", WebFilter.effectiveApprovedBrowser())
+        assertEquals(WebFilter.DEFAULT_BROWSER, WebFilter.effectiveApprovedBrowser())
     }
 
     // The site admin's "allow incognito" switch reached only

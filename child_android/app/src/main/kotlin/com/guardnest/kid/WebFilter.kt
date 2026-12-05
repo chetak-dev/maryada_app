@@ -81,14 +81,10 @@ object WebFilter {
         )
     }
 
-    /** The browser package the child is allowed to use (defaults to Chrome). */
-    fun effectiveApprovedBrowser(): String =
-        policy.approvedBrowser?.takeIf { it.isNotBlank() } ?: DEFAULT_BROWSER
+    // Chrome-only app access is independent of website-filter settings.
+    fun effectiveApprovedBrowser(): String = DEFAULT_BROWSER
 
-    /** True when non-approved browsers should be locked. Follows the site
-     *  admin's switch alone — safe browsing used to imply it, so turning the
-     *  switch off changed nothing and every other browser stayed blocked. */
-    fun shouldLockOtherBrowsers(): Boolean = policy.blockOtherBrowsers
+    fun shouldLockOtherBrowsers(): Boolean = true
 
     const val DEFAULT_BROWSER = "com.android.chrome"
 
@@ -162,7 +158,7 @@ object WebFilter {
      */
     fun reasonFor(host: String): String? {
         val p = policy // one snapshot for the whole decision
-        if (!p.enabled) return null
+        if (ContentFilter.isAllowedDomain(host)) return null
         val d = host.lowercase().removePrefix("www.")
         if (d.isEmpty()) return null
         if (matchesBlockedSite(d, p.blockedSites)) return REASON_BLOCKLIST
@@ -171,6 +167,7 @@ object WebFilter {
         if (canonical != null && matchesBlockedSite(canonical, p.blockedSites)) {
             return REASON_BLOCKLIST
         }
+        if (!p.enabled) return null
         return CategoryFeed.categoryOf(d, p.enabledCategories)
     }
 

@@ -23,10 +23,16 @@ class AppRule {
   final List<String> packageNames;
 
   /// Set on a child's screen when the family-wide rule already blocks / allows
-  /// this app. The device blocks when EITHER rule does, so an inherited rule
-  /// can't be undone from here — it's shown, not editable.
+  /// this app. The child's own exception ([allowedForChild]) can lift a
+  /// family-wide block for that child only.
   bool blockedByFamily;
   bool bankingByFamily;
+
+  /// Child screen: this child is exempt from the family-wide block.
+  bool allowedForChild;
+
+  /// Family screen: names of children exempt from the family-wide block.
+  List<String> exceptions;
 
   AppRule({
     required this.packageName,
@@ -39,6 +45,8 @@ class AppRule {
     this.packageNames = const [],
     this.blockedByFamily = false,
     this.bankingByFamily = false,
+    this.allowedForChild = false,
+    this.exceptions = const [],
   });
 
   /// All packages this rule governs, never empty.
@@ -76,8 +84,21 @@ class AppRule {
   String get initials =>
       appName.trim().isEmpty ? '?' : appName.trim()[0].toUpperCase();
 
-  /// What the child device actually enforces: either rule blocking is enough.
-  bool get effectivelyBlocked => blocked || blockedByFamily;
+  /// What the child device actually enforces.
+  bool get effectivelyBlocked =>
+      blocked || (blockedByFamily && !allowedForChild);
+
+  /// Child screen: the parent's switch. Lifting a family-wide block records an
+  /// exception; otherwise it is this child's own block.
+  void setBlockedForChild(bool value) {
+    if (blockedByFamily) {
+      allowedForChild = !value;
+      if (!value) blocked = false;
+    } else {
+      blocked = value;
+      allowedForChild = false;
+    }
+  }
   bool get effectivelyBanking => bankingAllowed || bankingByFamily;
 }
 

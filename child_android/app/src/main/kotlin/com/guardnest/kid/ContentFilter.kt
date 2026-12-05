@@ -1,5 +1,7 @@
 package com.guardnest.kid
 
+import java.util.Locale
+
 /**
  * Content-based page blocking. Complements the URL/host filter ([WebFilter]) by
  * scanning the *visible page text* (read via the accessibility service) for
@@ -27,23 +29,15 @@ object ContentFilter {
      */
     @Volatile var backendByCategory: Map<String, Set<String>> = emptyMap()
 
-    /**
-     * Domains the site admin has vouched for (`appConfig/contentFilter`).
-     *
-     * Reference and scripture sites discuss the very things this filter looks
-     * for — an encyclopedia article about a betting company, or a spiritual text
-     * explaining why something is harmful. Content and keyword matching is
-     * skipped on these. It does NOT unblock a domain that is itself on a
-     * category blocklist, so vouching for a site by mistake cannot open a known
-     * bad one.
-     */
+    // Site-admin trust overrides website filtering, not app rules or bedtime.
     @Volatile var allowedDomains: Set<String> = emptySet()
 
     /** True when [host] is vouched for, or is a subdomain of one that is. */
     fun isAllowedDomain(host: String): Boolean {
         if (host.isBlank() || allowedDomains.isEmpty()) return false
-        val h = host.lowercase().removePrefix("www.")
-        for (d in allowedDomains) {
+        val h = WebAddress.normalizeHost(host) ?: return false
+        for (raw in allowedDomains) {
+            val d = WebAddress.parse(raw)?.host?.removePrefix("www.") ?: continue
             if (h == d || h.endsWith(".$d")) return true
         }
         return false
@@ -210,13 +204,11 @@ object ContentFilter {
         ),
         "drugs" to setOf(
             "cocaine", "heroin", "marijuana", "cannabis", "lsd", "mdma",
-            "ecstasy", "methamphetamine", "buy drugs", "buy weed",
+            "ecstasy pills", "methamphetamine", "buy drugs", "buy weed",
             "magic mushrooms", "fentanyl", "ketamine", "hashish", "opioids",
             "thc", "weed for sale", "cannabis oil", "buy hashish",
             "crystal meth",
-            // Weak terms are matched as substrings on a page, so "rum" and
-            // "liquor" are deliberately absent: they live inside drum, forum,
-            // spectrum and liquorice. Buying is covered by the STRONG phrases.
+            // Purchase phrases remain stronger evidence than ambiguous everyday vocabulary.
             "vape", "vaping", "e-cigarette", "juul", "nicotine", "hookah",
             "shisha", "tobacco", "cigarette", "alcohol", "whisky", "vodka",
             "beer",
@@ -239,6 +231,10 @@ object ContentFilter {
 
     private val WEAK: Set<String> =
         WEAK_BY_CATEGORY.values.flatMapTo(LinkedHashSet()) { it }
+
+    private val weakPageTerms = WEAK_BY_CATEGORY.values.map { terms ->
+        terms.sortedByDescending { it.length }
+    }
 
     /**
      * The STRONG terms that are safe to match against *page text*: the
@@ -329,10 +325,8 @@ object ContentFilter {
     /** Explanatory pages must be this much denser before they are blocked. */
     private const val EXPLANATORY_MULTIPLIER = 4.0
 
-    /**
-     * Below this, density is meaningless — the accessibility tree may only have
-     * yielded a nav bar — so the old distinct-term rule decides.
-     */
+    // Small accessibility fragments are not reliable evidence of a page's subject.
+    private const val MIN_PAGE_WORDS = 15
     private const val MIN_WORDS_FOR_DENSITY = 60
 
     private fun wordCount(text: String): Int {
@@ -348,50 +342,40 @@ object ContentFilter {
         return n
     }
 
-    private fun occurrences(text: String, term: String): Int {
-        if (term.isEmpty()) return 0
-        var n = 0
-        var i = text.indexOf(term)
-        while (i >= 0) {
-            n++
-            i = text.indexOf(term, i + term.length)
-        }
-        return n
-    }
-
     /**
      * Decides on the generic terms, by how concentrated they are rather than
      * how many appeared. Returns the term to block on, or null.
      */
     private fun weakVerdict(textLower: String): String? {
-        var distinct = 0
-        var total = 0
-        var first: String? = null
-        for (t in WEAK) {
-            val c = occurrences(textLower, t)
-            if (c > 0) {
-                if (first == null) first = t
-                distinct++
-                total += c
-            }
-        }
-        if (distinct < WEAK_THRESHOLD) return null
         val words = wordCount(textLower)
-        if (words < MIN_WORDS_FOR_DENSITY) return first
-        val density = total * 1000.0 / words
-        var explaining = 0
-        for (s in SAFE_CONTEXT) {
-            if (textLower.contains(s)) {
-                explaining++
-                if (explaining >= SAFE_CONTEXT_THRESHOLD) break
+        if (words < MIN_PAGE_WORDS) return null
+        val explaining = SAFE_CONTEXT.count { containsWord(textLower, it) } >= SAFE_CONTEXT_THRESHOLD
+        if (explaining && words < MIN_WORDS_FOR_DENSITY) return null
+        val needed = WEAK_DENSITY_MIN * if (explaining) EXPLANATORY_MULTIPLIER else 1.0
+        for (terms in weakPageTerms) {
+            val occupied = BooleanArray(textLower.length)
+            val matched = HashSet<String>()
+            var total = 0
+            for (term in terms) {
+                var at = textLower.indexOf(term)
+                while (at >= 0) {
+                    val end = at + term.length
+                    if (KeywordMatcher.isWholeWord(textLower, at, end) &&
+                        (at until end).none { occupied[it] }
+                    ) {
+                        for (i in at until end) occupied[i] = true
+                        matched.add(term)
+                        total++
+                    }
+                    at = textLower.indexOf(term, at + term.length)
+                }
+            }
+            // Overlapping phrases and unrelated categories must not count as two independent hits.
+            if (matched.size >= WEAK_THRESHOLD && total * 1000.0 / words >= needed) {
+                return WEAK.first { it in matched }
             }
         }
-        val needed = if (explaining >= SAFE_CONTEXT_THRESHOLD) {
-            WEAK_DENSITY_MIN * EXPLANATORY_MULTIPLIER
-        } else {
-            WEAK_DENSITY_MIN
-        }
-        return if (density >= needed) first else null
+        return null
     }
 
     /**
@@ -402,12 +386,12 @@ object ContentFilter {
         if (textLower.isBlank()) return null
 
         // Parent + backend keywords: a single match blocks (curated lists).
-        parentTextMatcher().firstMatch(textLower)?.let { return it }
-        backendTextMatcher().firstMatch(textLower)?.let { return it }
+        parentTextMatcher().firstMatch(textLower, wholeWords = true)?.let { return it }
+        backendTextMatcher().firstMatch(textLower, wholeWords = true)?.let { return it }
 
         // Strong built-in phrases: a single match blocks. Single-word brands
         // are host-only (see STRONG_TEXT).
-        strongTextMatcher.firstMatch(textLower)?.let { return it }
+        strongTextMatcher.firstMatch(textLower, wholeWords = true)?.let { return it }
 
         // Generic terms are judged by concentration, not by count.
         return weakVerdict(textLower)
@@ -422,7 +406,7 @@ object ContentFilter {
      */
     fun matchHost(host: String): String? {
         if (host.isBlank()) return null
-        val h = host.lowercase()
+        val h = host.lowercase(Locale.ROOT).trimEnd('.')
         for (w in parentKeywords) {
             if (w.length >= 3 && !w.contains(' ') && hostHas(h, w)) return w
         }
@@ -435,25 +419,16 @@ object ContentFilter {
         return null
     }
 
-    /**
-     * A term carrying a dot is a DOMAIN and only matches on a label boundary;
-     * anything else is a brand and may sit anywhere in the host.
-     *
-     * Without the distinction "x.com" blocks xbox.com, which is how a single
-     * two-character brand can take an unrelated site down with it.
-     */
+    // Brand labels and numbered mirrors qualify; unrelated words containing a brand do not.
     private fun hostHas(host: String, term: String): Boolean =
         if (term.contains('.')) host == term || host.endsWith(".$term")
-        else host.contains(term)
+        else host.split('.', '-').any { label ->
+            label == term || (label.startsWith(term) &&
+                label.drop(term.length).isNotEmpty() && label.drop(term.length).all { it.isDigit() })
+        }
 
     /**
-     * Like [match], but every term must sit on a word boundary.
-     *
-     * For chat messages and video titles. A page has enough text that a
-     * substring hit is a fair signal; a one-line message does not, and there
-     * the cost of being wrong is not a page the child can navigate away from
-     * but a false accusation about them. "ass" inside "class" must not report a
-     * child to their parent.
+    * Alert-only chat and video matching includes brands, unlike page-text blocking.
      */
     fun matchWords(textLower: String): String? {
         if (textLower.isBlank()) return null
@@ -489,10 +464,8 @@ object ContentFilter {
         if (term.isEmpty()) return false
         var i = text.indexOf(term)
         while (i >= 0) {
-            val before = if (i == 0) ' ' else text[i - 1]
             val end = i + term.length
-            val after = if (end >= text.length) ' ' else text[end]
-            if (!before.isLetterOrDigit() && !after.isLetterOrDigit()) return true
+            if (KeywordMatcher.isWholeWord(text, i, end)) return true
             i = text.indexOf(term, i + 1)
         }
         return false

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -13,8 +14,7 @@ import '../../models/child.dart';
 import '../../models/geofence.dart';
 import '../../theme/tokens.dart';
 
-/// Location & places: a live map per child, and the child's geofenced places.
-/// Places persist to Firestore when live.
+/// Reported locations, location history, and geofenced places.
 class LocationScreen extends StatefulWidget {
   const LocationScreen({super.key, this.childName, this.familyId, this.childId});
 
@@ -35,7 +35,7 @@ class _LocationScreenState extends State<LocationScreen> {
   Widget build(BuildContext context) {
     final title = widget.childName == null
         ? 'Location'
-        : 'Location · ${widget.childName}';
+        : 'Location \u00b7 ${widget.childName}';
     return Scaffold(
       appBar: AppBar(title: Text(title)),
       body: ListView(
@@ -49,6 +49,14 @@ class _LocationScreenState extends State<LocationScreen> {
               ),
               builder: (context, snap) {
                 final kids = snap.data ?? const <Child>[];
+                Widget locationCard([Child? child]) => LocationMapCard(
+                      key: child == null ? null : ValueKey(child.id),
+                      child: child,
+                      loading: !snap.hasData &&
+                          snap.connectionState == ConnectionState.waiting,
+                      hasError: snap.hasError,
+                      onRetry: () => setState(() {}),
+                    );
 
                 // Per-child view: that child's location + history.
                 if (widget.childId != null) {
@@ -62,7 +70,7 @@ class _LocationScreenState extends State<LocationScreen> {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _LiveLocationCard(child: c),
+                      locationCard(c),
                       if (c != null && c.hasLocation) ...[
                         const SizedBox(height: AppSpacing.lg),
                         Text('Location history',
@@ -76,17 +84,12 @@ class _LocationScreenState extends State<LocationScreen> {
 
                 // Common view: every child's location, no history.
                 final located = kids.where((k) => k.hasLocation).toList();
-                if (located.isEmpty) return const _LiveLocationCard();
+                if (located.isEmpty) return locationCard();
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     for (final c in located) ...[
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: AppSpacing.xs),
-                        child: Text(c.name,
-                            style: Theme.of(context).textTheme.titleSmall),
-                      ),
-                      _LiveLocationCard(child: c),
+                      locationCard(c),
                       const SizedBox(height: AppSpacing.md),
                     ],
                   ],
@@ -94,7 +97,7 @@ class _LocationScreenState extends State<LocationScreen> {
               },
             )
           else
-            const _LiveLocationCard(),
+            const LocationMapCard(),
           const SizedBox(height: AppSpacing.lg),
           Text('Places', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: AppSpacing.sm),
@@ -132,150 +135,416 @@ class _LocationScreenState extends State<LocationScreen> {
   }
 }
 
-class _LiveLocationCard extends StatelessWidget {
-  const _LiveLocationCard({this.child});
+class LocationMapCard extends StatefulWidget {
+  const LocationMapCard({
+    super.key,
+    this.child,
+    this.loading = false,
+    this.hasError = false,
+    this.onRetry,
+    this.tileProvider,
+  });
+
   final Child? child;
+  final bool loading;
+  final bool hasError;
+  final VoidCallback? onRetry;
+  final TileProvider? tileProvider;
 
-  static String _ago(DateTime t) {
-    final d = DateTime.now().difference(t);
-    if (d.inMinutes < 1) return 'just now';
-    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
-    if (d.inHours < 24) return '${d.inHours} h ago';
-    return '${d.inDays} d ago';
-  }
+  @override
+  State<LocationMapCard> createState() => _LocationMapCardState();
+}
 
-  Future<void> _openInMaps(double lat, double lng) async {
+class _LocationMapCardState extends State<LocationMapCard> {
+  bool _expanded = false;
+
+  Future<void> _openInMaps(Child child) async {
     final uri = Uri.parse(
-        'https://www.google.com/maps/search/?api=1&query=$lat,$lng');
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+        'https://www.google.com/maps/search/?api=1&query=${child.lat},${child.lng}');
+    bool opened;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      opened = false;
+    }
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not open Maps. Please try again.')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final c = child;
-    final hasLoc = c != null && c.hasLocation;
+    final c = widget.child;
+    final hasLoc = c != null &&
+        c.hasLocation &&
+        c.lat!.isFinite &&
+        c.lng!.isFinite &&
+        c.lat!.abs() <= 90 &&
+        c.lng!.abs() <= 180;
     if (!hasLoc) {
       return Card(
         clipBehavior: Clip.antiAlias,
-        child: SizedBox(
-          height: 260,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [
-                      AppColors.primary.withValues(alpha: 0.18),
-                      AppColors.accent.withValues(alpha: 0.14),
-                    ],
-                  ),
-                ),
-              ),
-              CustomPaint(painter: _GridPainter(), size: Size.infinite),
-              const Center(
+        child: CustomPaint(
+          painter: _GridPainter(),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 240),
+            child: Padding(
+              padding: const EdgeInsets.all(AppSpacing.lg),
+              child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.location_searching_rounded,
-                        color: AppColors.primary, size: 44),
-                    SizedBox(height: 4),
-                    Text('Waiting for device location…',
-                        style: TextStyle(
-                            color: AppColors.textMuted,
-                            fontWeight: FontWeight.w600)),
+                    if (widget.loading && !widget.hasError)
+                      const CircularProgressIndicator()
+                    else
+                      Icon(
+                        widget.hasError
+                            ? Icons.cloud_off_rounded
+                            : Icons.location_searching_rounded,
+                        color: AppColors.textSecondaryOf(context),
+                        size: 40,
+                      ),
+                    const SizedBox(height: AppSpacing.md),
+                    Text(
+                      widget.hasError
+                          ? 'Could not load location'
+                          : widget.loading
+                              ? 'Loading reported location\u2026'
+                              : 'Waiting for device location\u2026',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: AppSpacing.sm),
+                    Text(
+                      widget.hasError
+                          ? 'Check your connection, then try again.'
+                          : 'A map will appear when a position is reported.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          color: AppColors.textSecondaryOf(context)),
+                    ),
+                    if (widget.hasError && widget.onRetry != null)
+                      TextButton.icon(
+                        onPressed: widget.onRetry,
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('Retry'),
+                      ),
                   ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       );
     }
 
-    // The map fills the card and the details float over it — the map is the
-    // content here, not a thumbnail above a text row.
     return Card(
       clipBehavior: Clip.antiAlias,
-      child: SizedBox(
-        height: 400,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: _MapThumb(
-                lat: c.lat!,
-                lng: c.lng!,
-                accuracy: c.locationAccuracy,
-                markerColor: c.avatarColor,
-                markerInitials: c.initials,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 18,
+                  backgroundColor: c.avatarColor,
+                  child: Text(c.initials,
+                      style: const TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.w700)),
+                ),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(c.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleSmall),
+                      Text('Last reported location',
+                          style: TextStyle(
+                              color: AppColors.textSecondaryOf(context),
+                              fontSize: 12)),
+                    ],
+                  ),
+                ),
+                IconButton.filledTonal(
+                  tooltip: _expanded ? 'Collapse map' : 'Expand map',
+                  onPressed: () => setState(() => _expanded = !_expanded),
+                  icon: Icon(_expanded
+                      ? Icons.unfold_less_rounded
+                      : Icons.unfold_more_rounded),
+                ),
+              ],
+            ),
+          ),
+          if (widget.hasError)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  AppSpacing.sm, 0, AppSpacing.sm, AppSpacing.sm),
+              child: _MapStatusBanner(
+                message: 'Could not refresh location. Showing the last report.',
+                onRetry: widget.onRetry,
               ),
             ),
-            Positioned(
-              left: AppSpacing.sm,
-              right: AppSpacing.sm,
-              bottom: AppSpacing.sm,
-              child: Container(
-                padding: const EdgeInsets.all(AppSpacing.md),
-                decoration: BoxDecoration(
-                  color: AppColors.surfaceOf(context),
-                  borderRadius: BorderRadius.circular(AppRadius.md),
-                  boxShadow: AppShadow.card,
-                ),
-                child: Row(
+          SizedBox(
+            height: _expanded
+                ? (MediaQuery.sizeOf(context).height * 0.72)
+                    .clamp(420.0, 720.0)
+                    .toDouble()
+                : 300,
+            child: _MapThumb(
+              lat: c.lat!,
+              lng: c.lng!,
+              accuracy: c.locationAccuracy,
+              markerColor: c.avatarColor,
+              markerInitials: c.initials,
+              tileProvider: widget.tileProvider,
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.all(AppSpacing.md),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
                   children: [
-                    CircleAvatar(
-                      radius: 18,
-                      backgroundColor: c.avatarColor,
-                      child: Text(
-                        c.initials,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 14),
-                      ),
-                    ),
-                    const SizedBox(width: AppSpacing.sm + 2),
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            c.address != null && c.address!.isNotEmpty
-                                ? c.address!
-                                : '${c.lat!.toStringAsFixed(5)}, ${c.lng!.toStringAsFixed(5)}',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13.5,
-                                height: 1.25),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            [
-                              if (c.locationUpdatedAt != null)
-                                'Updated ${_ago(c.locationUpdatedAt!)}',
-                              if (c.locationAccuracy != null)
-                                'accurate to ${c.locationAccuracy!.round()} m',
-                            ].join(' · '),
-                            style: const TextStyle(
-                                color: AppColors.textMuted, fontSize: 11.5),
-                          ),
-                        ],
+                      child: Text(
+                        c.address != null && c.address!.trim().isNotEmpty
+                            ? c.address!
+                            : '${c.lat!.toStringAsFixed(5)}, ${c.lng!.toStringAsFixed(5)}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: AppColors.textPrimaryOf(context),
+                            fontWeight: FontWeight.w600,
+                            fontSize: 14,
+                            height: 1.3),
                       ),
                     ),
                     const SizedBox(width: AppSpacing.sm),
                     IconButton.filledTonal(
                       tooltip: 'Open in Maps',
-                      onPressed: () => _openInMaps(c.lat!, c.lng!),
+                      onPressed: () => _openInMaps(c),
                       icon: const Icon(Icons.directions_rounded, size: 20),
                     ),
                   ],
                 ),
-              ),
+                const SizedBox(height: AppSpacing.sm),
+                LocationReportStatus(
+                  reportedAt: c.locationUpdatedAt,
+                  accuracy: c.locationAccuracy,
+                ),
+              ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+({String label, bool isStale}) locationFreshness(
+  DateTime? reportedAt, {
+  required DateTime now,
+}) {
+  if (reportedAt == null) {
+    return (label: 'Report time unavailable', isStale: true);
+  }
+  final age = now.difference(reportedAt);
+  if (age.isNegative) {
+    return (label: 'Report time is ahead of this device', isStale: true);
+  }
+  final isStale = age >= const Duration(minutes: 15);
+  final ago = age.inMinutes < 1
+      ? 'just now'
+      : age.inMinutes < 60
+          ? '${age.inMinutes} min ago'
+          : age.inHours < 24
+              ? '${age.inHours} h ago'
+              : '${age.inDays} d ago';
+  return (
+    label: '${isStale ? 'Older report' : 'Reported'} \u00b7 $ago',
+    isStale: isStale,
+  );
+}
+
+class LocationReportStatus extends StatefulWidget {
+  const LocationReportStatus({
+    super.key,
+    required this.reportedAt,
+    this.accuracy,
+    this.clock,
+  });
+
+  final DateTime? reportedAt;
+  final double? accuracy;
+  final DateTime Function()? clock;
+
+  @override
+  State<LocationReportStatus> createState() => _LocationReportStatusState();
+}
+
+class _LocationReportStatusState extends State<LocationReportStatus>
+    with WidgetsBindingObserver {
+  late final Timer _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _ticker.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final freshness = locationFreshness(
+      widget.reportedAt,
+      now: (widget.clock ?? DateTime.now)(),
+    );
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cautionColor = Color.lerp(
+        AppColors.warning, isDark ? Colors.white : Colors.black, 0.25)!;
+    final accuracy = widget.accuracy;
+    final hasAccuracy = accuracy != null && accuracy.isFinite && accuracy > 0;
+    final local = widget.reportedAt?.toLocal();
+    final l10n = MaterialLocalizations.of(context);
+    return Wrap(
+      spacing: AppSpacing.sm,
+      runSpacing: AppSpacing.sm,
+      children: [
+        Tooltip(
+          message: local == null
+              ? 'The device did not report a location time.'
+              : '${l10n.formatFullDate(local)} \u00b7 '
+                  '${l10n.formatTimeOfDay(TimeOfDay.fromDateTime(local))}',
+          child: _LocationPill(
+            icon: freshness.isStale
+                ? Icons.history_rounded
+                : Icons.schedule_rounded,
+            label: freshness.label,
+            color: freshness.isStale
+                ? cautionColor
+                : AppColors.textSecondaryOf(context),
+          ),
+        ),
+        _LocationPill(
+          icon: Icons.gps_fixed_rounded,
+          label: hasAccuracy
+              ? 'Accuracy \u00b1${accuracy.ceil()} m'
+              : 'Accuracy unavailable',
+          color: AppColors.textSecondaryOf(context),
+        ),
+      ],
+    );
+  }
+}
+
+class _LocationPill extends StatelessWidget {
+  const _LocationPill({
+    required this.icon,
+    required this.label,
+    required this.color,
+  });
+
+  final IconData icon;
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        border: Border.all(color: color.withValues(alpha: 0.2)),
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(label,
+                style: TextStyle(
+                    color: color, fontSize: 11.5, fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MapStatusBanner extends StatelessWidget {
+  const _MapStatusBanner({
+    required this.message,
+    this.loading = false,
+    this.onRetry,
+  });
+
+  final String message;
+  final bool loading;
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: AppColors.surfaceOf(context),
+      elevation: 2,
+      borderRadius: BorderRadius.circular(AppRadius.sm),
+      child: Padding(
+        padding: const EdgeInsets.all(AppSpacing.sm),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                if (loading)
+                  const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  Icon(Icons.cloud_off_rounded,
+                      size: 18, color: AppColors.textSecondaryOf(context)),
+                const SizedBox(width: AppSpacing.sm),
+                Expanded(
+                  child: Text(message,
+                      style: TextStyle(
+                          color: AppColors.textPrimaryOf(context), fontSize: 12)),
+                ),
+              ],
+            ),
+            if (onRetry != null)
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                    foregroundColor: AppColors.textPrimaryOf(context)),
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Retry'),
+              ),
           ],
         ),
       ),
@@ -283,9 +552,7 @@ class _LiveLocationCard extends StatelessWidget {
   }
 }
 
-/// An interactive map centred on the reported position. Replaces a single
-/// 256px OpenStreetMap tile stretched to fill the card, which was blurry and
-/// couldn't be panned or zoomed.
+/// An interactive map centred on the reported position.
 class _MapThumb extends StatefulWidget {
   const _MapThumb({
     required this.lat,
@@ -293,6 +560,7 @@ class _MapThumb extends StatefulWidget {
     this.accuracy,
     this.markerColor = AppColors.primary,
     this.markerInitials = '',
+    this.tileProvider,
   });
 
   final double lat;
@@ -300,6 +568,7 @@ class _MapThumb extends StatefulWidget {
   final double? accuracy;
   final Color markerColor;
   final String markerInitials;
+  final TileProvider? tileProvider;
 
   @override
   State<_MapThumb> createState() => _MapThumbState();
@@ -307,61 +576,139 @@ class _MapThumb extends StatefulWidget {
 
 class _MapThumbState extends State<_MapThumb> {
   final _controller = MapController();
+  final _tileReset = StreamController<void>.broadcast();
+  final _tiles = <Object, TileImage>{};
+  late final TileProvider _tileProvider;
+  bool _ready = false;
+  bool _loadingTiles = true;
+  bool _tileError = false;
+  bool _statusQueued = false;
+  bool _disposing = false;
+  double _zoom = 16;
+
+  @override
+  void initState() {
+    super.initState();
+    _tileProvider = widget.tileProvider ?? NetworkTileProvider();
+  }
 
   @override
   void didUpdateWidget(_MapThumb old) {
     super.didUpdateWidget(old);
-    // A fresh report moves the pin; follow it.
     if (old.lat != widget.lat || old.lng != widget.lng) {
-      _controller.move(LatLng(widget.lat, widget.lng), _controller.camera.zoom);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_ready) return;
+        _controller.move(LatLng(widget.lat, widget.lng), _controller.camera.zoom);
+      });
     }
   }
 
   @override
   void dispose() {
+    _disposing = true;
+    unawaited(_tileReset.close());
     _controller.dispose();
     super.dispose();
   }
 
-  /// Inverts the light basemap, then rotates hue 180° so parks stay green and
-  /// water stays blue instead of going magenta.
+  void _trackTile(Object key, TileImage? tile) {
+    if (_disposing) return;
+    if (tile == null) {
+      _tiles.remove(key);
+    } else {
+      _tiles[key] = tile;
+    }
+    if (_statusQueued) return;
+    _statusQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _statusQueued = false;
+      if (!mounted) return;
+      final active = _tiles.values
+          .where((image) => !image.cancelLoading.isCompleted)
+          .toList();
+      final loading =
+          active.isEmpty || active.any((image) => image.loadFinishedAt == null);
+      final error = active.any((image) => image.loadError);
+      if (loading == _loadingTiles && error == _tileError) return;
+      setState(() {
+        _loadingTiles = loading;
+        _tileError = error;
+      });
+    });
+  }
+
+  void _retryTiles() {
+    setState(() {
+      _loadingTiles = true;
+      _tileError = false;
+    });
+    _tileReset.add(null);
+  }
+
+  void _zoomBy(double delta) {
+    if (!_ready) return;
+    final camera = _controller.camera;
+    _controller.move(camera.center, (camera.zoom + delta).clamp(2.0, 17.0));
+  }
+
+  // Invert the raster and rotate its hue, without filtering pins or controls.
   static const _darkBasemapFilter = ColorFilter.matrix(<double>[
-    0.574, -1.430, -0.144, 0, 255, //
-    -0.426, -0.430, -0.144, 0, 255, //
-    -0.426, -1.430, 0.856, 0, 255, //
-    0, 0, 0, 1, 0, //
+    0.574, -1.430, -0.144, 0, 255,
+    -0.426, -0.430, -0.144, 0, 255,
+    -0.426, -1.430, 0.856, 0, 255,
+    0, 0, 0, 1, 0,
   ]);
 
   Widget _basemap(BuildContext context, bool isDark) {
     final tiles = TileLayer(
       urlTemplate:
           'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
-      // Esri serves a "Map data not yet available" placeholder past z17 over
-      // much of India. Retina simulation requests one zoom deeper than shown,
-      // and flutter_map caps that request at exactly maxNativeZoom — so 17
-      // keeps tiles sharp while never asking for the placeholder band.
+      // Keep Esri requests at z17 or below, including on high-density screens.
       maxNativeZoom: 17,
-      retinaMode: RetinaMode.isHighDensity(context),
+      retinaMode: false,
       userAgentPackageName: 'com.guardnest.guardnest_parent',
+      tileProvider: _tileProvider,
+      reset: _tileReset.stream,
+      evictErrorTileStrategy: EvictErrorTileStrategy.dispose,
+      tileBuilder: (context, tileWidget, tile) => _MapTileProbe(
+        tile: tile,
+        onChanged: _trackTile,
+        child: tileWidget,
+      ),
     );
-    // Esri has no dark basemap that keeps street detail at this zoom, so the
-    // dark map is derived from the light one.
-    return isDark
-        ? ColorFiltered(colorFilter: _darkBasemapFilter, child: tiles)
-        : tiles;
+    // Keep the layer mounted so theme changes do not dispose its provider.
+    return ColorFiltered(
+      colorFilter: isDark
+          ? _darkBasemapFilter
+          : const ColorFilter.mode(Colors.white, BlendMode.modulate),
+      child: tiles,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final here = LatLng(widget.lat, widget.lng);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accuracy = widget.accuracy;
+    final ringColor = isDark
+        ? Color.lerp(widget.markerColor, Colors.white, 0.45)!
+        : widget.markerColor;
     return Stack(
+      fit: StackFit.expand,
       children: [
         FlutterMap(
           mapController: _controller,
           options: MapOptions(
             initialCenter: here,
             initialZoom: 16,
+            minZoom: 2,
+            maxZoom: 17,
+            backgroundColor: AppColors.surfaceMutedOf(context),
+            keepAlive: true,
+            onMapReady: () => setState(() => _ready = true),
+            onPositionChanged: (camera, _) {
+              if (_zoom != camera.zoom) setState(() => _zoom = camera.zoom);
+            },
             interactionOptions: const InteractionOptions(
               flags: InteractiveFlag.pinchZoom |
                   InteractiveFlag.drag |
@@ -370,23 +717,21 @@ class _MapThumbState extends State<_MapThumb> {
           ),
           children: [
             _basemap(context, isDark),
-            if (widget.accuracy != null && widget.accuracy! > 0)
+            if (accuracy != null && accuracy.isFinite && accuracy > 0)
               CircleLayer(
                 circles: [
                   CircleMarker(
                     point: here,
-                    radius: widget.accuracy!,
+                    radius: accuracy,
                     useRadiusInMeter: true,
-                    color: widget.markerColor.withValues(alpha: 0.15),
-                    borderColor: widget.markerColor.withValues(alpha: 0.5),
-                    borderStrokeWidth: 1,
+                    color: ringColor.withValues(alpha: 0.15),
+                    borderColor: ringColor.withValues(alpha: 0.7),
+                    borderStrokeWidth: 1.5,
                   ),
                 ],
               ),
             MarkerLayer(
               markers: [
-                // An avatar pin (initials in the child's colour) rather than an
-                // anonymous dot, so the map reads as "this is where Aarav is".
                 Marker(
                   point: here,
                   width: 44,
@@ -420,7 +765,6 @@ class _MapThumbState extends State<_MapThumb> {
                           ),
                         ),
                       ),
-                      // The pin tip anchoring the avatar to the exact spot.
                       CustomPaint(
                         size: const Size(12, 8),
                         painter: _PinTipPainter(widget.markerColor),
@@ -430,9 +774,28 @@ class _MapThumbState extends State<_MapThumb> {
                 ),
               ],
             ),
-            const RichAttributionWidget(
+            RichAttributionWidget(
               alignment: AttributionAlignment.bottomLeft,
-              attributions: [
+              popupBackgroundColor: AppColors.surfaceOf(context),
+              openButton: (context, open) => IconButton.filledTonal(
+                tooltip: 'Map attribution',
+                onPressed: open,
+                style: IconButton.styleFrom(
+                  backgroundColor: AppColors.surfaceOf(context),
+                  foregroundColor: AppColors.textPrimaryOf(context),
+                ),
+                icon: const Icon(Icons.info_outline_rounded),
+              ),
+              closeButton: (context, close) => IconButton.filledTonal(
+                tooltip: 'Close map attribution',
+                onPressed: close,
+                style: IconButton.styleFrom(
+                  backgroundColor: AppColors.surfaceOf(context),
+                  foregroundColor: AppColors.textPrimaryOf(context),
+                ),
+                icon: const Icon(Icons.close_rounded),
+              ),
+              attributions: const [
                 TextSourceAttribution('Esri, HERE, Garmin'),
                 TextSourceAttribution('OpenStreetMap contributors'),
               ],
@@ -444,19 +807,93 @@ class _MapThumbState extends State<_MapThumb> {
           right: AppSpacing.sm,
           child: Material(
             color: AppColors.surfaceOf(context),
-            shape: const CircleBorder(),
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            clipBehavior: Clip.antiAlias,
             elevation: 2,
-            child: IconButton(
-              tooltip: 'Recenter',
-              onPressed: () => _controller.move(here, 16),
-              icon: const Icon(Icons.my_location_rounded,
-                  size: 20, color: AppColors.primary),
+            child: SizedBox(
+              width: 48,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Zoom in',
+                    onPressed: _ready && _zoom < 17 ? () => _zoomBy(1) : null,
+                    color: AppColors.textPrimaryOf(context),
+                    icon: const Icon(Icons.add_rounded),
+                  ),
+                  const Divider(height: 1, indent: 8, endIndent: 8),
+                  IconButton(
+                    tooltip: 'Zoom out',
+                    onPressed: _ready && _zoom > 2 ? () => _zoomBy(-1) : null,
+                    color: AppColors.textPrimaryOf(context),
+                    icon: const Icon(Icons.remove_rounded),
+                  ),
+                  const Divider(height: 1, indent: 8, endIndent: 8),
+                  IconButton(
+                    tooltip: 'Recenter on reported location',
+                    onPressed: _ready ? () => _controller.move(here, 16) : null,
+                    color: AppColors.textPrimaryOf(context),
+                    icon: const Icon(Icons.my_location_rounded, size: 20),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+        if (_loadingTiles || _tileError)
+          Positioned(
+            top: AppSpacing.sm,
+            left: AppSpacing.sm,
+            right: 72,
+            child: _MapStatusBanner(
+              message: _tileError
+                  ? 'Some map tiles could not load. Check your connection.'
+                  : 'Loading map\u2026',
+              loading: !_tileError,
+              onRetry: _tileError ? _retryTiles : null,
+            ),
+          ),
       ],
     );
   }
+}
+
+class _MapTileProbe extends StatefulWidget {
+  const _MapTileProbe({
+    required this.tile,
+    required this.onChanged,
+    required this.child,
+  });
+
+  final TileImage tile;
+  final void Function(Object key, TileImage? tile) onChanged;
+  final Widget child;
+
+  @override
+  State<_MapTileProbe> createState() => _MapTileProbeState();
+}
+
+class _MapTileProbeState extends State<_MapTileProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onChanged(this, widget.tile);
+  }
+
+  @override
+  void didUpdateWidget(_MapTileProbe oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    widget.onChanged(this, widget.tile);
+  }
+
+  @override
+  void dispose() {
+    widget.onChanged(this, null);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class _PinTipPainter extends CustomPainter {
@@ -527,7 +964,7 @@ class _GeofenceCard extends StatelessWidget {
                       style: const TextStyle(fontWeight: FontWeight.w600)),
                   const SizedBox(height: 2),
                   Text(
-                    '${geofence.address} · ${geofence.radiusMeters}m',
+                    '${geofence.address} \u00b7 ${geofence.radiusMeters}m',
                     style: Theme.of(context)
                         .textTheme
                         .bodySmall
@@ -579,8 +1016,7 @@ class _HistoryList extends StatelessWidget {
           );
         }
 
-        // Points arrive newest-first, so buckets appear in order as the label
-        // changes while walking the list.
+        // Keep the repository's newest-first order within each date bucket.
         final sections = <Widget>[];
         String? bucket;
         var group = <LocationPoint>[];
@@ -665,8 +1101,7 @@ class _HistoryTile extends StatelessWidget {
   const _HistoryTile({required this.point});
   final LocationPoint point;
 
-  /// Section headers carry the day, so the tile only needs the clock time —
-  /// plus the date for entries older than yesterday.
+  /// Show the clock time, plus the date for entries older than yesterday.
   static String _when(DateTime? t) {
     if (t == null) return '';
     final now = DateTime.now();

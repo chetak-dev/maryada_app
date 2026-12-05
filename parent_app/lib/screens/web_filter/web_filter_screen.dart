@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../../data/db.dart';
 import '../../data/site_policy_repository.dart';
 import '../../data/web_filter_repository.dart';
+import '../../data/website_input.dart';
 import '../../models/web_filter.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/access_scope.dart';
@@ -24,9 +25,7 @@ class WebFilterScreen extends StatefulWidget {
 }
 
 class _WebFilterScreenState extends State<WebFilterScreen> {
-  // Safe browsing can't be switched off by anyone, so this is a constant — it
-  // is kept as a field only because the layout below reads it.
-  static const bool _enabled = true;
+  bool _enabled = true;
   final _categories = demoCategories();
   final _blocked = <String>[];
   final _controller = TextEditingController();
@@ -41,8 +40,9 @@ class _WebFilterScreenState extends State<WebFilterScreen> {
     _policySub = SitePolicyRepository.instance.watchPolicy().listen((p) {
       if (!mounted) return;
       setState(() {
+        _enabled = p.safeBrowsingEnabled;
         for (final c in _categories) {
-          c.blocked = p.blockedCategories.contains(c.id);
+          c.blocked = _enabled && p.blockedCategories.contains(c.id);
         }
       });
     });
@@ -94,11 +94,7 @@ class _WebFilterScreenState extends State<WebFilterScreen> {
   void _addSite() {
     final raw = _controller.text.trim().toLowerCase();
     if (raw.isEmpty) return;
-    final host = raw
-        .replaceFirst(RegExp(r'^https?://'), '')
-        .replaceFirst('www.', '')
-        .split('/')
-        .first;
+    final host = normalizeVisitedDomain(raw);
     if (host.isEmpty || !host.contains('.')) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Enter a valid website, e.g. site.com')),
@@ -141,7 +137,7 @@ class _WebFilterScreenState extends State<WebFilterScreen> {
               ),
               title: const Text('Safe browsing',
                   style: TextStyle(fontWeight: FontWeight.w600)),
-              subtitle: const Text('Always on · cannot be turned off'),
+              subtitle: Text(_enabled ? 'On \u00b7 managed by site admin' : 'OFF \u00b7 automatic website protection is disabled'),
               trailing: const Icon(Icons.lock_outline_rounded,
                   color: AppColors.textMuted, size: 18),
             ),
@@ -168,8 +164,8 @@ class _WebFilterScreenState extends State<WebFilterScreen> {
                 Expanded(
                   child: Text(
                     _enabled
-                        ? 'On — your child is protected. Unsafe sites are blocked.'
-                        : 'Off — no websites are blocked. Your child can visit any site.',
+                        ? 'Automatic website protection is enabled. Check each device\u2019s permissions and update status.'
+                        : 'Not protected by automatic website filtering. Explicit blocks still apply unless a site is trusted.',
                     style: TextStyle(
                       color: _enabled ? AppColors.success : AppColors.danger,
                       fontWeight: FontWeight.w600,
@@ -207,9 +203,9 @@ class _WebFilterScreenState extends State<WebFilterScreen> {
           // Custom blocklist — org admins may add their own sites (this only
           // adds protection, never removes it).
           Opacity(
-            opacity: (_enabled && _canEdit) ? 1 : 0.5,
+            opacity: _canEdit ? 1 : 0.5,
             child: IgnorePointer(
-              ignoring: !_enabled || !_canEdit,
+              ignoring: !_canEdit,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [

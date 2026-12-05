@@ -129,6 +129,22 @@ class MainActivity : Activity() {
     private var linking = false
     private var unlinking = false
 
+    // Update progress card, updated in place so the screen doesn't flicker.
+    private var updateStatus: TextView? = null
+    private var updateBar: ProgressBar? = null
+    private var showingUpdate = false
+    private val updateWatch = object : Runnable {
+        override fun run() {
+            val progress = AppUpdater.currentProgress()
+            if ((progress != null) != showingUpdate) {
+                render()
+            } else if (progress != null) {
+                applyUpdateProgress(progress)
+            }
+            uiHandler.postDelayed(this, 500)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.setBackgroundColor(cBg)
@@ -141,6 +157,22 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4)
         }
         render()
+        consumeUpdateAction(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        consumeUpdateAction(intent)
+    }
+
+    private fun consumeUpdateAction(intent: Intent) {
+        if (intent.action != UpdateReminder.ACTION_MANUAL_UPDATE &&
+            !intent.getBooleanExtra(UpdateReminder.EXTRA_MANUAL_UPDATE, false)
+        ) return
+        intent.action = null
+        intent.removeExtra(UpdateReminder.EXTRA_MANUAL_UPDATE)
+        uiHandler.post { if (!isFinishing) onCheckForUpdate() }
     }
 
     override fun onResume() {
@@ -148,15 +180,24 @@ class MainActivity : Activity() {
         // Back in the app — stop any pending grant-return poll.
         awaitingGrant = null
         uiHandler.removeCallbacks(grantPoll)
+        EnforcementService.restoreLegacyTemporaryAccess(this)
+        if (ChildStore.tempAccess(this) && !ChildStore.temporaryAccessWasPaused(this) &&
+            Permissions.hasAccessibility(this) && Permissions.accessibilityBound(this)
+        ) {
+            ChildStore.finishTemporaryAccess(this)
+        }
+        EnforcementService.restoreTemporaryAccessIfRecovered(this)
+        TempAccessNotice.sync(this)
+        UpdateReminder.sync(this)
         // Re-check after returning from any system settings/consent screen.
         render()
-        // Clears the banking-mode notice the moment the last permission is back.
-        TempAccessNotice.sync(this)
         // Posts (or clears) the "setup isn't finished" reminder.
         SetupNotice.sync(this)
         wasPaired = ChildStore.isPaired(this)
         uiHandler.removeCallbacks(pairingWatch)
         uiHandler.postDelayed(pairingWatch, 1000)
+        uiHandler.removeCallbacks(updateWatch)
+        uiHandler.post(updateWatch)
         attachRemovalWatch()
         maybeRequestLocation()
     }
@@ -164,6 +205,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         uiHandler.removeCallbacks(pairingWatch)
+        uiHandler.removeCallbacks(updateWatch)
         removalWatch?.remove()
         removalWatch = null
     }
@@ -183,8 +225,8 @@ class MainActivity : Activity() {
             .collection("children").document(cid)
             .addSnapshotListener { snap, _ ->
                 if (snap != null && !snap.exists() && !snap.metadata.isFromCache) {
-                    ChildStore.clear(this)
                     DeviceLockdown.releaseForRemoval(this)
+                    ChildStore.clear(this)
                     WebFilterVpnService.stop(this)
                     removalWatch?.remove()
                     removalWatch = null
@@ -272,6 +314,15 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
 
+        val progress = AppUpdater.currentProgress()
+        showingUpdate = progress != null
+        updateStatus = null
+        updateBar = null
+        if (progress != null) {
+            body.addView(buildUpdateProgressCard(progress))
+            body.addView(gap(dp(14)))
+        }
+
         if (!permissionsComplete()) {
             // Mandatory setup gate — device can't be linked until all granted.
             body.addView(buildSetupGate())
@@ -304,6 +355,136 @@ class MainActivity : Activity() {
         root.addView(buildVersionFooter())
 
         return root
+    }
+
+    private fun buildUpdateProgressCard(progress: AppUpdater.Progress): View = card().apply {
+        addView(TextView(this@MainActivity).apply {
+            text = "\u2B07\uFE0F  Updating Maryada"
+            textSize = 16f
+            setTextColor(cInk)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        addView(gap(dp(10)))
+        addView(ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(cPrimary)
+            indeterminateTintList = ColorStateList.valueOf(cPrimary)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            updateBar = this
+        })
+        addView(gap(dp(8)))
+        addView(TextView(this@MainActivity).apply {
+            textSize = 13.5f
+            setTextColor(cMuted)
+            updateStatus = this
+        })
+        applyUpdateProgress(progress)
+    }
+
+    private fun applyUpdateProgress(progress: AppUpdater.Progress) {
+        val percent = progress.percent
+        updateBar?.apply {
+            isIndeterminate = progress.stage == AppUpdater.Stage.INSTALLING || percent == null
+            if (percent != null) this.progress = percent
+        }
+        updateStatus?.text = when {
+            progress.stage == AppUpdater.Stage.INSTALLING ->
+                "Installing\u2026 If Android asks, tap Update."
+            percent == null -> "Downloading update\u2026"
+            else -> "Downloading update\u2026 $percent% completed"
+        }
+    }
+
+    private fun buildBankingHelpCard(): View = card().apply {
+        addView(TextView(this@MainActivity).apply {
+            text = "\uD83C\uDFE6  Follow the below steps incase you want to use a " +
+                "UPI/Banking app"
+            textSize = 16f
+            setTextColor(cInk)
+            typeface = Typeface.DEFAULT_BOLD
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        addView(gap(dp(14)))
+
+        val steps = listOf(
+            "Tap the button below - \u201CRequest Temporary Access\u201D.",
+            "Confirm \u201CTurn off\u201D. App blocking switches off.",
+            "Chrome, WhatsApp and YouTube stay locked while App blocking is off. " +
+                "Other apps stay available unless a parent block, pause or bedtime applies.",
+            "Finish your banking work.",
+            "Come back here and switch \u201CApp blocking\u201D back on.",
+            "The temporary app restrictions are lifted. Parent blocks, pause and bedtime still apply.",
+        )
+        steps.forEachIndexed { i, text ->
+            if (i > 0) addView(gap(dp(10)))
+            addView(buildStepRow(i + 1, text))
+        }
+
+        addView(gap(dp(16)))
+        addView(filledButton("Request Temporary Access") { onTemporaryAccess() })
+    }
+
+    private fun buildStepRow(number: Int, text: String): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            addView(TextView(this@MainActivity).apply {
+                this.text = "$number"
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = rounded(cPrimary, dp(100), Color.TRANSPARENT, 0)
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+            })
+            addView(TextView(this@MainActivity).apply {
+                this.text = text
+                textSize = 13.5f
+                setTextColor(cInk)
+                setLineSpacing(dp(3).toFloat(), 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply { marginStart = dp(10) }
+            })
+        }
+
+    private fun openAccessibilitySettings(): Boolean {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return true
+        } catch (e: Exception) {
+            Diag.warn(this, "openAccessibilitySettings", e)
+            toast("Open Android Settings, then Accessibility, to restore Maryada.")
+            return false
+        }
+    }
+
+    private fun onTemporaryAccess() {
+        showSheet(
+            emoji = "\uD83C\uDFE6",
+            title = "Use Temporary Access for banking?",
+            message = "App blocking (Accessibility) will turn off. Website filtering and on-screen monitoring " +
+                "will pause. Chrome, WhatsApp and YouTube will be restricted, but unrelated apps stay usable. " +
+                "Parent blocks and pause/bedtime still apply. Restore App blocking when you finish.",
+            confirmLabel = "Turn off",
+            dismissLabel = "Cancel",
+        ) {
+            if (!TempAccessNotice.begin(this)) {
+                toast("Could not start Temporary Access. Please try again.")
+                return@showSheet
+            }
+            EnforcementService.start(this)
+            if (AccessibilityController.disable()) {
+                ChildStore.markTemporaryAccessPaused(this)
+            } else if (!openAccessibilitySettings()) {
+                ChildStore.finishTemporaryAccess(this)
+                TempAccessNotice.cancelLegacy(this)
+                EnforcementService.start(this)
+            }
+            uiHandler.postDelayed({ render() }, 500)
+        }
     }
 
     /** The installed app version, e.g. "v1.0.0(0)". */
@@ -846,108 +1027,6 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Steps for running a banking or UPI app.
-     *
-     * Every newly paired child asked how to do this. Spelling it out on the
-     * home page answers it once, and the button that starts the flow sits at
-     * the end of the steps that explain it.
-     */
-    private fun buildBankingHelpCard(): View {
-        val col = card()
-
-        col.addView(TextView(this).apply {
-            text = "\uD83C\uDFE6  Follow the below steps incase you want to use a " +
-                "UPI/Banking app"
-            textSize = 16f
-            setTextColor(cInk)
-            typeface = Typeface.DEFAULT_BOLD
-            setLineSpacing(dp(3).toFloat(), 1f)
-        })
-        col.addView(gap(dp(14)))
-
-        val steps = listOf(
-            "Tap the button below - \u201CRequest Temporary Access\u201D.",
-            "Confirm \u201CTurn off\u201D. App blocking switches off.",
-            "Only your allowed apps open now \u2014 everything else stays locked. " +
-                "That is normal.",
-            "Finish your banking work.",
-            "Come back here and switch \u201CApp blocking\u201D back on.",
-            "Your apps will all work again.",
-        )
-        steps.forEachIndexed { i, text ->
-            if (i > 0) col.addView(gap(dp(10)))
-            col.addView(buildStepRow(i + 1, text))
-        }
-
-        col.addView(gap(dp(16)))
-        col.addView(filledButton("Request Temporary Access") { onTemporaryAccess() })
-        return col
-    }
-
-    /** One numbered step: a filled circle and its instruction. */
-    private fun buildStepRow(number: Int, text: String): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-            addView(TextView(this@MainActivity).apply {
-                this.text = "$number"
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                background = rounded(cPrimary, dp(100), Color.TRANSPARENT, 0)
-                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
-            })
-            addView(TextView(this@MainActivity).apply {
-                this.text = text
-                textSize = 13.5f
-                setTextColor(cInk)
-                setLineSpacing(dp(3).toFloat(), 1f)
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-                ).apply { marginStart = dp(10) }
-            })
-        }
-
-    /**
-     * Confirms, then turns off the accessibility service — the one protection
-     * banking apps refuse to run alongside — while keeping device admin so the
-     * app still can't be uninstalled. The device drops into banking mode
-     * (lockbox): only the parent's allow-list stays usable. Turning
-     * accessibility back on restores everything.
-     */
-    private fun onTemporaryAccess() {
-        showSheet(
-            emoji = "\uD83C\uDFE6",
-            title = "Turn off monitoring?",
-            message = "So a banking app will run.\n" +
-                "Only your allowed apps will work until you turn App blocking " +
-                "back on.",
-            confirmLabel = "Turn off",
-            dismissLabel = "Cancel",
-        ) {
-            // Remember this was intentional so the enforcement service can
-            // restore protection once it returns.
-            ChildStore.setTempAccess(this, true)
-            TempAccessNotice.begin(this)
-            // Accessibility is the only thing banking apps object to, so it
-            // is the only protection this turns off — notification access
-            // and call/SMS access stay exactly as the child granted them.
-            WebFilterVpnService.stop(this)
-            if (!AccessibilityController.disable()) {
-                // Fallback: open the accessibility screen to toggle it off.
-                try {
-                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                } catch (_: Exception) {
-                }
-            }
-            // Take the child to the permission screen once the change
-            // propagates (accessibility now shows as missing).
-            uiHandler.postDelayed({ render() }, 500)
-        }
-    }
-
-    /**
      * Takes a published update now instead of waiting for the background check,
      * which only runs every few hours. On a Device Owner device the install is
      * silent, so the app simply restarts on the new build.
@@ -962,7 +1041,7 @@ class MainActivity : Activity() {
                 )
                 AppUpdater.CheckResult.DOWNLOADING -> showSheet(
                     "\u2B07\uFE0F", "Update found",
-                    "Downloading now. The app will restart on its own.",
+                    "Downloading the update. If Android asks, approve the installation to finish updating.",
                 )
                 AppUpdater.CheckResult.BUSY -> showSheet(
                     "\u23F3", "Already checking",
@@ -976,11 +1055,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * The tucked-away options: updating and uninstalling — neither belongs on
-     * the front screen. Temporary access lives on the banking card instead,
-     * where the steps explaining it are.
-     */
+    // Updating and uninstalling stay in the options menu.
     private fun showMoreMenu() {
         if (!ChildStore.isPaired(this)) {
             toast("This device isn’t linked yet.")
@@ -1241,8 +1316,8 @@ class MainActivity : Activity() {
     }
 
     private fun performLocalUnlink() {
-        ChildStore.clear(this)
         DeviceLockdown.releaseForRemoval(this)
+        ChildStore.clear(this)
         WebFilterVpnService.stop(this)
         try {
             stopService(Intent(this, EnforcementService::class.java))

@@ -86,10 +86,7 @@ class SitePolicyRepository {
     );
   }
 
-  /// Domains the admin vouches for. Content and keyword matching is skipped on
-  /// these, so a reference or scripture site that discusses what the filter
-  /// looks for isn't blocked for saying the word. Category blocklists still
-  /// apply, so this cannot open a known bad site.
+  /// Site-admin exceptions to all website checks; app and schedule rules remain.
   Stream<List<String>> watchAllowedDomains() =>
       _contentDoc.snapshots().map((d) => _readDomains(d.data()));
 

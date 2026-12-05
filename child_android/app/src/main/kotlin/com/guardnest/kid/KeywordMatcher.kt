@@ -25,7 +25,7 @@ class KeywordMatcher(terms: Iterable<String>) {
     val isEmpty: Boolean get() = ordered.isEmpty()
 
     /** The first term in list order that occurs anywhere in [text], or null. */
-    fun firstMatch(text: String): String? {
+    fun firstMatch(text: String, wholeWords: Boolean = false): String? {
         if (ordered.isEmpty() || text.isEmpty()) return null
         var best = Int.MAX_VALUE
         val n = text.length
@@ -36,7 +36,9 @@ class KeywordMatcher(terms: Iterable<String>) {
                 for (idx in bucket) {
                     if (idx >= best) continue
                     val t = ordered[idx]
-                    if (text.regionMatches(i, t, 0, t.length)) {
+                    if (text.regionMatches(i, t, 0, t.length) &&
+                        (!wholeWords || isWholeWord(text, i, i + t.length))
+                    ) {
                         best = idx
                         if (best == 0) return ordered[0]
                     }
@@ -45,5 +47,11 @@ class KeywordMatcher(terms: Iterable<String>) {
             i++
         }
         return if (best == Int.MAX_VALUE) null else ordered[best]
+    }
+
+    companion object {
+        internal fun isWholeWord(text: String, start: Int, end: Int): Boolean =
+            (start == 0 || !text[start - 1].isLetterOrDigit()) &&
+                (end == text.length || !text[end].isLetterOrDigit())
     }
 }

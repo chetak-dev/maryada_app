@@ -8,13 +8,13 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 
-/**
- * Central check for the protections the child device must keep granted. Shared
- * by the setup UI ([MainActivity]) and the enforcement service, so if the child
- * later turns a permission off, the service can detect it and pull the child
- * back to the permission screen.
- */
+// Only apps dependent on missing monitoring permissions receive temporary restrictions.
 object Permissions {
+
+    internal fun appMonitoringState(ctx: Context) = AppMonitoringState(
+        accessibility = !ChildStore.tempAccess(ctx) && accessibilityOk(ctx),
+        notifications = hasNotificationAccess(ctx),
+    )
 
     fun hasUsageAccess(ctx: Context): Boolean = UsageReporter.hasAccess(ctx)
 
@@ -37,15 +37,7 @@ object Permissions {
 
     fun hasOverlay(ctx: Context): Boolean = Settings.canDrawOverlays(ctx)
 
-    /**
-     * The accessibility GRANT — the service is listed in the system setting.
-     *
-     * This is deliberately not "is the service running". Vivo, Oppo and Xiaomi
-     * ROMs kill the service whenever they feel like it while leaving the switch
-     * on; treating that as a revoked permission dropped the phone into the
-     * lockbox and locked the child out of a device nobody had tampered with.
-     * A real revoke clears the setting, and that is still caught instantly.
-     */
+    // The accessibility grant is separate from service liveness.
     fun hasAccessibility(ctx: Context): Boolean {
         val cn = ComponentName(ctx, GuardNestAccessibilityService::class.java)
             .flattenToString()
@@ -70,8 +62,7 @@ object Permissions {
      */
     fun accessibilityBound(ctx: Context): Boolean {
         if (AccessibilityController.service == null) return false
-        // A platform that won't answer must not be read as "dead" — that would
-        // lock a child out of an untampered phone.
+        // An unavailable platform answer is not evidence of a stalled service.
         val system = systemSaysBound(ctx) ?: return true
         if (!system) {
             android.util.Log.w(
@@ -101,27 +92,10 @@ object Permissions {
     fun accessibilityStalled(ctx: Context): Boolean =
         hasAccessibility(ctx) && !accessibilityBound(ctx)
 
-    /**
-     * How long a granted-but-dead accessibility service is tolerated before the
-     * device counts as unprotected.
-     *
-     * An OEM power manager kills the service several times a day and it rebinds
-     * on its own, so reacting instantly locked the child out of an untampered
-     * phone. Tolerating it forever was worse: nothing would be monitored and
-     * the parent's screen would still read "Protected".
-     */
+    // Allow transient service restarts before showing a monitoring warning.
     const val STALL_GRACE_MS = 10 * 60 * 1000L
 
-    /**
-     * Accessibility as the lockbox sees it: granted, and either alive or dead
-     * for less than [STALL_GRACE_MS].
-     *
-     * The stall clock is stamped here rather than by the caller. The enforcement
-     * tick only runs every 30s, and this is read from the 700ms lock guard, so
-     * waiting for the tick to stamp it meant an unstamped stall read as "dead"
-     * and slammed the lockbox shut the instant the service was killed — exactly
-     * the lockout the grace period exists to prevent.
-     */
+    // Report a missing or persistently stalled service without blocking other apps.
     fun accessibilityOk(ctx: Context): Boolean {
         if (!hasAccessibility(ctx)) return false
         val stalledSince = ChildStore.accessibilityStallSince(ctx)
@@ -137,15 +111,7 @@ object Permissions {
         return now - stalledSince < STALL_GRACE_MS
     }
 
-    /**
-     * Notification access, which lets [GuardNestNotificationListener] read the
-     * YouTube media session for full-screen/background watch history. It's a
-     * REQUIRED protection (part of [allGranted]); when it's off the enforcement
-     * lockbox restricts the device until it's granted. Temporary Access disables
-     * the listener component (via DeviceLockdown), which correctly flips this to
-     * false. The grant persists even if the OS kills the running service, so a
-     * battery-manager kill does NOT trip the lockbox — only a real revoke does.
-     */
+    // Notification access remains a setup requirement, not an app-lock condition.
     fun hasNotificationAccess(ctx: Context): Boolean {
         val cn = ComponentName(ctx, GuardNestNotificationListener::class.java)
         val flat = Settings.Secure.getString(
@@ -179,13 +145,7 @@ object Permissions {
     @Volatile private var cachedAt = 0L
     private const val CACHE_MS = 3_000L
 
-    /**
-     * [allGranted] costs ~8 binder round-trips (two of them `Settings.Secure`
-     * content-provider reads). The enforcement loop and every window change ask
-     * for it, which was enough to make the whole phone feel slow, so those hot
-     * callers get an answer that may be up to [CACHE_MS] old — a revoked
-     * permission is still caught within seconds.
-     */
+    // Cache repeated health checks to avoid unnecessary binder calls.
     fun allGrantedCached(ctx: Context): Boolean {
         val now = SystemClock.elapsedRealtime()
         if (cachedAt != 0L && now - cachedAt < CACHE_MS) return cached

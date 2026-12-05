@@ -18,13 +18,15 @@ if (keystorePropertiesFile.exists()) {
 android {
     namespace = "com.guardnest.kid"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
 
     defaultConfig {
         applicationId = "com.guardnest.kid"
         minSdk = 24
         targetSdk = 35
-        versionCode = 58
-        versionName = "1.0.0"
+        versionCode = 62
+        versionName = "1.0.1"
+        buildConfigField("int", "RELEASE_REVISION", "3")
     }
 
     signingConfigs {

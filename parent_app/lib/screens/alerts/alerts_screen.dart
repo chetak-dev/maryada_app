@@ -4,8 +4,11 @@ import '../../data/alert_policy_repository.dart';
 import '../../data/alerts_repository.dart';
 import '../../data/db.dart';
 import '../../data/family_repository.dart';
+import '../../data/website_input.dart';
+import '../../data/site_policy_repository.dart';
 import '../../models/activity.dart';
 import '../../models/child.dart';
+import '../../services/safe_browsing_watch.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/profile_button.dart';
 import '../../widgets/theme_toggle_button.dart';
@@ -55,6 +58,7 @@ class _LiveAlertsState extends State<_LiveAlerts> {
       FamilyRepository.instance.watchMyFamilyId(widget.uid);
   late final Stream<AlertPolicy> _policy =
       AlertPolicyRepository.instance.watch();
+  late final Stream<WebPolicy> _webPolicy = SitePolicyRepository.instance.watchPolicy();
 
   String _forFamily = '';
   int _limit = AlertsRepository.pageSize;
@@ -123,6 +127,7 @@ class _LiveAlertsState extends State<_LiveAlerts> {
                         .where((a) =>
                             a.type != AlertType.unknown &&
                             a.type != AlertType.tamper &&
+                            !(a.type == AlertType.blockedWebsite && isMalformedWebsiteBlock(a.detail)) &&
                             names.containsKey(a.childId) &&
                             policy.allows(a.type, a.category))
                         .toList();
@@ -139,11 +144,25 @@ class _LiveAlertsState extends State<_LiveAlerts> {
                             kidSnap.data ?? const <Child>[]),
                       ...relevant,
                     ];
-                    if (feed.isEmpty && !more) return _EmptyAlerts();
-                    return _AlertFeed(
-                      alerts: feed,
-                      nameFor: (id) => names[id] ?? 'Device',
-                      onLoadOlder: more ? _loadOlder : null,
+                    return StreamBuilder<WebPolicy>(
+                      stream: _webPolicy,
+                      builder: (context, webSnap) => ValueListenableBuilder<bool>(
+                        valueListenable: SafeBrowsingWatch.instance.disabled,
+                        builder: (context, disabled, _) {
+                          final current = currentProtectionAlerts(
+                            kidSnap.data ?? const <Child>[],
+                            safeBrowsingEnabled: !disabled &&
+                                (webSnap.data?.safeBrowsingEnabled ?? true),
+                          );
+                          final complete = [...current, ...feed];
+                          if (complete.isEmpty && !more) return _EmptyAlerts();
+                          return _AlertFeed(
+                            alerts: complete,
+                            nameFor: (id) => names[id] ?? 'Device',
+                            onLoadOlder: more ? _loadOlder : null,
+                          );
+                        },
+                      ),
                     );
                   },
                 );

@@ -1,18 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../../data/site_policy_repository.dart';
+import '../../data/website_input.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/feedback.dart';
 import '../../widgets/typed_danger_dialog.dart';
 
-/// Site-admin list of domains the content filter leaves alone.
-///
-/// Reference and scripture sites discuss the very things the filter looks for —
-/// an encyclopedia entry naming a betting company, or a text explaining why
-/// something is harmful — and were being blocked for saying the word. Vouching
-/// for a domain skips content and keyword matching on it; the category
-/// blocklists still apply, so this can't open a known bad site.
+/// Site-admin exceptions override website rules for an exact domain and its subdomains.
 class AllowedDomainsScreen extends StatefulWidget {
   const AllowedDomainsScreen({super.key});
 
@@ -32,12 +27,7 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
 
   /// Reduces whatever was pasted — a full URL, a www host — to a bare domain.
   static String _normalise(String raw) {
-    var s = raw.trim().toLowerCase();
-    if (s.isEmpty) return '';
-    s = s.replaceFirst(RegExp(r'^[a-z]+://'), '');
-    s = s.split('/').first.split('?').first;
-    s = s.replaceFirst(RegExp(r'^www\.'), '');
-    return s;
+    return normalizeVisitedDomain(raw);
   }
 
   static bool _looksLikeDomain(String s) =>
@@ -140,10 +130,10 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
                     SizedBox(width: AppSpacing.sm),
                     Expanded(
                       child: Text(
-                        'Keyword and page-content checks are skipped on these '
-                        'sites, so a scripture or reference page is not blocked '
-                        'for explaining something. Blocked categories still '
-                        'apply — this cannot open a known bad site.',
+                        'These domains and their subdomains bypass all Maryada '
+                        'website blocks, including category lists, keywords and DNS checks. '
+                        'Add only sites you trust. App blocks and pause/bedtime still apply. '
+                        'Children must install the new release for this override.',
                         style: TextStyle(fontSize: 13),
                       ),
                     ),

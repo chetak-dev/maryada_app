@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/app_rules_repository.dart';
 import '../../data/db.dart';
+import '../../data/family_repository.dart';
 import '../../models/app_rule.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/access_scope.dart';
@@ -10,7 +11,7 @@ import '../../widgets/feedback.dart';
 import '../../widgets/read_only_banner.dart';
 
 /// Which apps the list is showing.
-enum _AppFilter { all, blocked, banking }
+enum _AppFilter { all, blocked }
 
 /// App rules editor: search installed apps, block them, or set a per-app daily
 /// limit. Persists to Firestore when [familyId] is set and connected.
@@ -77,11 +78,14 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
         widget.familyId!,
         childId: widget.childId,
       );
-      // On a child's screen the family-wide rules apply too — the device
-      // blocks when either does, so show the same merged picture.
+      // On a child's screen the family-wide rules apply too, unless this
+      // child has an exception.
       final family = widget.childId == null
           ? const <String, AppRuleData>{}
           : await AppRulesRepository.instance.load(widget.familyId!);
+      final exceptions = widget.childId == null
+          ? await _loadExceptions()
+          : const <String, List<String>>{};
       if (!mounted) return;
       setState(() {
         _apps = reported
@@ -106,8 +110,16 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
           final f = mergeRules(app.allPackages.map((p) => family[p]));
           if (f != null) {
             app.blockedByFamily = f.blocked;
-            app.bankingByFamily = f.bankingAllowed;
           }
+          final familyBlocked =
+              app.allPackages.where((p) => family[p]?.blocked == true);
+          app.allowedForChild = familyBlocked.isNotEmpty &&
+              familyBlocked.every((p) => saved[p]?.allowed == true);
+          app.exceptions = {
+            for (final p in app.allPackages)
+              if (saved[p]?.blocked == true) ...?exceptions[p],
+          }.toList()
+            ..sort();
         }
         _loading = false;
       });
@@ -117,6 +129,17 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
       // Otherwise this looks identical to "the child has no apps yet".
       context.showError('Couldn’t load app rules', e);
     }
+  }
+
+  Future<Map<String, List<String>>> _loadExceptions() async {
+    final kids = await FamilyRepository.instance.scopedChildren(widget.familyId!);
+    final names = <String, String>{};
+    for (final kid in kids.docs) {
+      if (kid.data()['paired'] != true) continue;
+      final name = (kid.data()['name'] as String?)?.trim() ?? '';
+      names[kid.id] = name.isEmpty ? 'Child' : name;
+    }
+    return AppRulesRepository.instance.loadExceptions(widget.familyId!, names);
   }
 
   /// Writes one app's rule, undoing [revert] if the save is rejected — a switch
@@ -134,6 +157,7 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
         blocked: app.blocked,
         dailyLimitMinutes: app.dailyLimitMinutes,
         bankingAllowed: app.bankingAllowed,
+        allowed: app.allowedForChild,
         childId: widget.childId,
       );
     } catch (e) {
@@ -150,7 +174,6 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
       return switch (_filter) {
         _AppFilter.all => true,
         _AppFilter.blocked => a.effectivelyBlocked,
-        _AppFilter.banking => a.effectivelyBanking,
       };
     }).toList();
   }
@@ -162,7 +185,6 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
         ? 'App rules'
         : 'App rules · ${widget.childName}';
     final blocked = _apps.where((a) => a.effectivelyBlocked).length;
-    final banking = _apps.where((a) => a.effectivelyBanking).length;
     final list = _filtered;
     final device = widget.deviceLabel;
     return Scaffold(
@@ -220,7 +242,6 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
             child: _RulesSummary(
               total: _apps.length,
               blocked: blocked,
-              banking: banking,
               filter: _filter,
               // Tapping the active stat clears it, so "all" needs no chip.
               onFilter: (f) =>
@@ -273,16 +294,18 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
                       onBlockChanged: (v) {
                         if (!_canEdit) return;
                         final app = list[i];
-                        final was = app.blocked;
-                        setState(() => app.blocked = v);
-                        _persist(app, () => app.blocked = was);
-                      },
-                      onBankingChanged: (v) {
-                        if (!_canEdit) return;
-                        final app = list[i];
-                        final was = app.bankingAllowed;
-                        setState(() => app.bankingAllowed = v);
-                        _persist(app, () => app.bankingAllowed = was);
+                        final was = (app.blocked, app.allowedForChild);
+                        setState(() {
+                          if (widget.childId == null) {
+                            app.blocked = v;
+                          } else {
+                            app.setBlockedForChild(v);
+                          }
+                        });
+                        _persist(app, () {
+                          app.blocked = was.$1;
+                          app.allowedForChild = was.$2;
+                        });
                       },
                     ),
                   ),
@@ -293,20 +316,17 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
   }
 }
 
-/// The headline for the list: how many apps are installed, and how many carry
-/// a rule. The two counts double as filters.
+/// Installed-app count with a selectable blocked-app count.
 class _RulesSummary extends StatelessWidget {
   const _RulesSummary({
     required this.total,
     required this.blocked,
-    required this.banking,
     required this.filter,
     required this.onFilter,
   });
 
   final int total;
   final int blocked;
-  final int banking;
   final _AppFilter filter;
   final ValueChanged<_AppFilter> onFilter;
 
@@ -352,13 +372,6 @@ class _RulesSummary extends StatelessWidget {
                 icon: Icons.block_rounded,
                 active: filter == _AppFilter.blocked,
                 onTap: () => onFilter(_AppFilter.blocked),
-              ),
-              _Stat(
-                value: banking,
-                label: 'Temp access',
-                icon: Icons.account_balance_rounded,
-                active: filter == _AppFilter.banking,
-                onTap: () => onFilter(_AppFilter.banking),
               ),
             ],
           ),
@@ -437,21 +450,18 @@ class _AppTile extends StatelessWidget {
     required this.app,
     required this.canEdit,
     required this.onBlockChanged,
-    required this.onBankingChanged,
   });
 
   final AppRule app;
   final bool canEdit;
   final ValueChanged<bool> onBlockChanged;
-  final ValueChanged<bool> onBankingChanged;
 
   @override
   Widget build(BuildContext context) {
     final owners = app.owners.isNotEmpty ? app.owners.join(', ') : null;
-    // A family-wide rule can't be undone from one child's screen, so its
-    // controls are shown in their real state but locked.
-    final lockBlock = app.blockedByFamily;
-    final lockBanking = app.bankingByFamily;
+    final exceptions = app.blocked && app.exceptions.isNotEmpty
+        ? 'Allowed for ${app.exceptions.join(', ')}'
+        : null;
     return Container(
       decoration: BoxDecoration(
         color: AppColors.surfaceOf(context),
@@ -512,9 +522,8 @@ class _AppTile extends StatelessWidget {
                       fontSize: 11.5,
                     ),
                   ),
-                if (owners != null ||
-                    app.effectivelyBlocked ||
-                    app.effectivelyBanking) ...[
+                if (owners != null || app.effectivelyBlocked ||
+                    app.blockedByFamily || exceptions != null) ...[
                   const SizedBox(height: 5),
                   Wrap(
                     spacing: 6,
@@ -523,17 +532,26 @@ class _AppTile extends StatelessWidget {
                     children: [
                       if (app.effectivelyBlocked)
                         const _Tag(label: 'Blocked', color: AppColors.danger),
-                      if (app.effectivelyBanking)
-                        const _Tag(
-                          label: 'Temp access',
-                          color: AppColors.success,
-                          icon: Icons.account_balance_rounded,
-                        ),
-                      if (lockBlock || lockBanking)
+                      if (app.blockedByFamily)
                         const _Tag(
                           label: 'All children',
                           color: AppColors.info,
                           icon: Icons.groups_2_rounded,
+                        ),
+                      if (app.blockedByFamily && app.allowedForChild)
+                        const _Tag(
+                          label: 'Exception',
+                          color: AppColors.success,
+                          icon: Icons.check_circle_outline_rounded,
+                        ),
+                      if (exceptions != null)
+                        Text(
+                          exceptions,
+                          style: const TextStyle(
+                            color: AppColors.success,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       if (owners != null)
                         Text(
@@ -551,27 +569,7 @@ class _AppTile extends StatelessWidget {
           ),
           Switch(
             value: app.effectivelyBlocked,
-            onChanged: (canEdit && !lockBlock) ? onBlockChanged : null,
-          ),
-          PopupMenuButton<String>(
-            tooltip: 'More',
-            enabled: canEdit && !lockBanking,
-            position: PopupMenuPosition.under,
-            icon: const Icon(
-              Icons.more_vert_rounded,
-              size: 20,
-              color: AppColors.textMuted,
-            ),
-            onSelected: (v) {
-              if (v == 'banking') onBankingChanged(!app.bankingAllowed);
-            },
-            itemBuilder: (context) => [
-              CheckedPopupMenuItem<String>(
-                value: 'banking',
-                checked: app.effectivelyBanking,
-                child: const Text('Allow in Temp access mode'),
-              ),
-            ],
+            onChanged: canEdit ? onBlockChanged : null,
           ),
         ],
       ),

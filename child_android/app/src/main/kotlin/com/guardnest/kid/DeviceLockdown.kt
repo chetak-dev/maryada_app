@@ -322,6 +322,7 @@ object DeviceLockdown {
         val admin = admin(ctx)
         try {
             if (dpm.isDeviceOwnerApp(ctx.packageName)) {
+                AppBlocker.releaseTrackedForRemoval(ctx)
                 removeProtection(ctx)
             } else if (dpm.isAdminActive(admin)) {
                 dpm.removeActiveAdmin(admin)

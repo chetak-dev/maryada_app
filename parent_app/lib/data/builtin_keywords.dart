@@ -141,7 +141,7 @@ const Map<String, List<String>> kBuiltinWeakKeywords = {
   ],
   'drugs': [
     'cocaine', 'heroin', 'marijuana', 'cannabis', 'lsd', 'mdma',
-    'ecstasy', 'methamphetamine', 'buy drugs', 'buy weed',
+    'ecstasy pills', 'methamphetamine', 'buy drugs', 'buy weed',
     'magic mushrooms', 'fentanyl', 'ketamine', 'hashish', 'opioids',
     'thc', 'weed for sale', 'cannabis oil', 'buy hashish',
     'crystal meth',

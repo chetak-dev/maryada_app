@@ -11,6 +11,13 @@ package com.guardnest.kid
  */
 object Pkgs {
 
+    @Volatile
+    private var discoveredBrowsers: Set<String> = emptySet()
+
+    fun updateBrowserInventory(packages: Set<String>) {
+        discoveredBrowsers = packages.toSet()
+    }
+
     /** Known browser packages across the common Android OEMs. */
     val BROWSERS: Set<String> = setOf(
         "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
@@ -36,7 +43,7 @@ object Pkgs {
 
     /** True if [pkg] is a web browser. */
     fun isBrowser(pkg: String): Boolean =
-        pkg.isNotEmpty() && (pkg in BROWSERS || pkg.contains("browser"))
+        pkg.isNotEmpty() && (pkg in BROWSERS || pkg in discoveredBrowsers)
 
     /** True if [pkg] is a YouTube app (official or a fork). Forks are
      *  repackaged constantly, so the name is matched as well as the list. */

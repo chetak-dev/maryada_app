@@ -1,18 +1,22 @@
 package com.guardnest.kid
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.ConnectivityManager
 import android.os.Build
 import androidx.annotation.RequiresApi
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.mlkit.vision.common.InputImage
@@ -21,12 +25,6 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.Calendar
 import java.util.Locale
 
-/**
- * Lets the app UI ask the running accessibility service to turn itself off —
- * used by the "Temporary Access" button, which drops only the accessibility
- * permission so a strict banking app can run. When it's off, [EnforcementService]
- * locks the device down to the parent's allow-list until it's turned back on.
- */
 object AccessibilityController {
     @Volatile
     var service: android.accessibilityservice.AccessibilityService? = null
@@ -65,12 +63,15 @@ object AccessibilityController {
  */
 class GuardNestAccessibilityService : AccessibilityService() {
 
+    private val browserSession = BrowserPageSession()
+    private var serviceConnected = false
+    private data class BrowserView(val page: BrowserPage, val roots: List<AccessibilityNodeInfo>)
+
     private var lastToast = 0L
     private var lastTamperToast = 0L
     private var lastPairingVerify = 0L
     private var lastLockToast = 0L
     private var lastBlockPageAt = 0L
-    private var lastBrowserToast = 0L
     private var lastShot = 0L
     @Volatile private var shotInFlight = false
     // Coalesces the per-event browser guards; a loading page fires content
@@ -93,8 +94,13 @@ class GuardNestAccessibilityService : AccessibilityService() {
             try {
                 pumpYoutubeWatchTime()
             } catch (_: Throwable) {
+                ytPreviewTracker.reset()
+                lastFeedScanAt = 0L
+                lastFeedPositionKey = null
+                ytActivePlayback = false
+                lastYtTickAt = 0L
             } finally {
-                ytHandler.postDelayed(this, YT_PUMP_MS)
+                if (serviceConnected) ytHandler.postDelayed(this, YT_PUMP_MS)
             }
         }
     }
@@ -127,7 +133,13 @@ class GuardNestAccessibilityService : AccessibilityService() {
     // Periodic browser OCR guard: screenshots the browser and reads the words
     // rendered on the page (text the accessibility tree doesn't expose), then
     // blocks the page on any unsafe word.
-    @Volatile private var imgShotInFlight = false
+    private data class ImageRequest(
+        val ticket: BrowserPageSession.Ticket,
+        val bounds: Rect,
+        val startedAt: Long,
+    )
+    private var imageRequest: ImageRequest? = null
+    private var lastOcrTicket: BrowserPageSession.Ticket? = null
     private var lastImgShot = 0L
     // aHash of the last scanned browser frame; identical frames skip the OCR
     // pass so a static page costs almost no battery.
@@ -157,6 +169,15 @@ class GuardNestAccessibilityService : AccessibilityService() {
         val type = event?.eventType ?: return
         val pkg = event.packageName?.toString() ?: return
 
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            (type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED &&
+                isUrlBarId(event.source?.viewIdResourceName))
+        ) {
+            browserSession.invalidate()
+            browserContentDirty = true
+        }
+
         // Anti-tamper first: block deactivate-admin / uninstall of GuardNest.
         if (guardTamperScreens(pkg)) return
 
@@ -173,40 +194,12 @@ class GuardNestAccessibilityService : AccessibilityService() {
             if (pkg != packageName || !LockOverlay.isShowing()) ForegroundApp.set(pkg)
             // Pause / bedtime: block every app except emergency calls & home.
             if (guardScreenTimeLock(pkg)) return
-            // If a required protection was turned off, only let the child use the
-            // apps needed to fix it — everything else is bounced to GuardNest.
-            if (guardPermissionLockdown(pkg)) return
-            if (pkg != packageName && BlockedApps.isBlocked(pkg)) {
-                blockApp(pkg)
-                return
-            }
-            // Only one browser allowed: bounce out of any other browser, so no
-            // browser's private/incognito mode can be used. Safe browsing locks
-            // the child to Chrome (the approved browser).
-            if (pkg != packageName && WebFilter.shouldLockOtherBrowsers() &&
-                ForegroundApp.isBrowser(pkg) &&
-                pkg != WebFilter.effectiveApprovedBrowser()
-            ) {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                val now = System.currentTimeMillis()
-                if (now - lastBrowserToast > 2000) {
-                    lastBrowserToast = now
-                    Toast.makeText(
-                        this,
-                        "This browser is blocked. Use the one your parent approved.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return
-            }
+            if (guardAppAccess(pkg)) return
         }
 
         // For a browser, read the address bar and record the visited site.
-        // A loading or scrolling web page fires content-changed events
-        // continuously, and each pass here walks every window's node tree — left
-        // unthrottled it made browsing crawl. Blocking still lands well inside a
-        // second, and the 250ms imageGuard/OCR pass is unaffected.
-        if (pkg != packageName && ForegroundApp.isBrowserForeground()) {
+        // Browser events and polling share a budget to avoid duplicate tree scans.
+        if (pkg != packageName && ForegroundApp.isBrowser(pkg)) {
             // Any browser event means the tree may differ from the last scan.
             browserContentDirty = true
             staticFrames = 0
@@ -248,40 +241,87 @@ class GuardNestAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * Records the currently-playing YouTube video's title and channel. Reads the
-     * watch page's metadata block (`video_metadata_layout`) whose first text is
-     * the title and whose "@handle" is the channel. Works across YouTube forks
-     * because they share Google's resource-id names (only the package differs).
-     */
-    private fun captureYoutube(pkg: String) {
+    // Poll only previews; watch-page and Shorts capture keep their event paths.
+    @Suppress("DEPRECATION")
+    private fun captureYoutube(pkg: String, previewOnly: Boolean = false) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (!serviceConnected || !Pkgs.isYoutube(pkg) || ForegroundApp.packageName != pkg ||
+            pm?.isInteractive != true || keyguard?.isKeyguardLocked == true
+        ) {
+            ytPreviewTracker.reset()
+            lastFeedScanAt = 0L
+            lastFeedPositionKey = null
+            ytActivePlayback = false
+            lastYtTitle = null
+            lastYtChannel = null
+            lastYtTickAt = 0L
+            return
+        }
         val root = try {
             rootInActiveWindow
         } catch (_: Exception) {
             null
         }
-        // Search capture is independent of watch-time tracking, so it runs even
-        // while the MediaSession source owns the watch history.
-        if (root != null) captureYoutubeSearch(pkg, root)
-        // When the notification-listener MediaSession source is covering YouTube
-        // (it works full-screen and in the background), defer entirely to it so
-        // we don't double-count watch time or create duplicate title entries.
-        if (YoutubeWatch.mediaActive()) {
-            ytActivePlayback = false
-            return
-        }
         if (root == null) {
-            // Without a readable screen we no longer know what's playing. The
-            // pump used to keep crediting the last title here, so a failed read
-            // quietly added the current video's time to the previous one.
+            ytPreviewTracker.reset()
+            lastFeedScanAt = 0L
+            lastFeedPositionKey = null
             ytActivePlayback = false
+            lastYtTickAt = 0L
             return
         }
-        // Shorts are watched by scrolling (no watch-page metadata), so try them
-        // first; then the standard watch page; then inline autoplay in the feed.
-        if (captureYoutubeShorts(pkg, root)) return
-        if (captureYoutubeWatchPage(pkg, root)) return
-        captureYoutubeFeed(root)
+        try {
+            if (!root.refresh() || root.packageName?.toString() != pkg || !root.isVisibleToUser) {
+                ytPreviewTracker.reset()
+                lastFeedScanAt = 0L
+                lastFeedPositionKey = null
+                ytActivePlayback = false
+                lastYtTickAt = 0L
+                return
+            }
+            if (!previewOnly) captureYoutubeSearch(pkg, root)
+            val mediaActive = YoutubeWatch.mediaActive()
+            if (!previewOnly && !mediaActive) {
+                if (captureYoutubeShorts(pkg, root) || captureYoutubeWatchPage(pkg, root)) {
+                    ytPreviewTracker.reset()
+                    lastFeedScanAt = 0L
+                    lastFeedPositionKey = null
+                    return
+                }
+            } else {
+                fun hasVisibleId(id: String): Boolean {
+                    val matches = root.findAccessibilityNodeInfosByViewId("$pkg:id/$id")
+                        ?: return false
+                    return try {
+                        matches.any { it.isVisibleToUser }
+                    } finally {
+                        matches.forEach { it.recycle() }
+                    }
+                }
+                val shorts = REEL_IDS.any { hasVisibleId(it) }
+                if (shorts || hasVisibleId("video_metadata_layout")) {
+                    ytPreviewTracker.reset()
+                    lastFeedScanAt = 0L
+                    lastFeedPositionKey = null
+                    if (mediaActive || shorts) {
+                        ytActivePlayback = false
+                        lastYtTickAt = 0L
+                    }
+                    return
+                }
+            }
+            // Feed ownership is checked against its own title, not any session.
+            captureYoutubeFeed(root)
+        } catch (_: Exception) {
+            ytPreviewTracker.reset()
+            lastFeedScanAt = 0L
+            lastFeedPositionKey = null
+            ytActivePlayback = false
+            lastYtTickAt = 0L
+        } finally {
+            root.recycle()
+        }
     }
 
     // The last search seen in the YouTube app, so an open results page that
@@ -351,64 +391,284 @@ class GuardNestAccessibilityService : AccessibilityService() {
         }
     }
 
-    // Feed autoplay: which video is centred, and since when (dwell detection).
-    private var lastFeedTitle: String? = null
-    private var lastFeedSince = 0L
+    // Feed time has its own evidence-based accounting, never a dwell seed.
+    private val ytPreviewTracker = YoutubePreviewTracker()
+    private var lastFeedScanAt = 0L
+    private var lastFeedWindowId = -1
+    private var lastFeedForegroundAt = 0L
+    private var lastFeedPositionKey: String? = null
     // Same idea for Shorts, which are scrolled through quickly.
     private var lastShortTitle: String? = null
     private var lastShortSince = 0L
 
-    /**
-     * Best-effort capture of a 16:9 video that autoplays inline in the YouTube
-     * home feed while the child scrolls (no tap needed). Picks the video cell
-     * most centred on screen and only records it once it has stayed centred for
-     * a short dwell — so videos merely scrolled past aren't logged.
-     */
+    // Playback evidence must belong to one bounded, visible video card.
+    @Suppress("DEPRECATION")
     private fun captureYoutubeFeed(root: AccessibilityNodeInfo) {
-        val dm = resources.displayMetrics
-        val centerY = dm.heightPixels / 2
-        val minWidth = (dm.widthPixels * 0.55).toInt()
-        val rect = Rect()
-        var bestCd: String? = null
-        var bestDist = Int.MAX_VALUE
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        var scanned = 0
-        while (queue.isNotEmpty() && scanned < 700) {
-            val node = queue.removeFirst()
-            scanned++
-            val cd = node.contentDescription?.toString()?.trim()
-            if (cd != null && cd.length in 8..220 && looksLikeVideoDesc(cd)) {
-                node.getBoundsInScreen(rect)
-                // A feed video thumbnail is wide and currently on screen.
-                if (rect.width() >= minWidth &&
-                    rect.top < dm.heightPixels && rect.bottom > 0
-                ) {
-                    val dist = kotlin.math.abs((rect.top + rect.bottom) / 2 - centerY)
-                    if (dist < bestDist) {
-                        bestDist = dist
-                        bestCd = cd
-                    }
-                }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
+        val now = SystemClock.elapsedRealtime()
+        if (lastFeedWindowId != root.windowId || lastFeedForegroundAt != ForegroundApp.changedAt) {
+            ytPreviewTracker.reset()
+            lastFeedScanAt = 0L
+            lastFeedPositionKey = null
+            lastFeedWindowId = root.windowId
+            lastFeedForegroundAt = ForegroundApp.changedAt
         }
-        val cd = bestCd ?: return
-        val (title, channel) = parseFeedDescription(cd)
-        if (title.length < 3) return
-        val now = System.currentTimeMillis()
-        if (title != lastFeedTitle) {
-            // Newly centred — start the dwell timer, don't record yet.
-            lastFeedTitle = title
-            lastFeedSince = now
+        if (lastFeedScanAt > 0L && now - lastFeedScanAt in 0L until YT_PUMP_MS) return
+        lastFeedScanAt = now
+
+        data class FeedNode(
+            val node: AccessibilityNodeInfo,
+            val parent: Int,
+            val depth: Int,
+            var complete: Boolean = true,
+        )
+        data class Preview(
+            val cardIndex: Int,
+            val titleIndex: Int,
+            val bounds: Rect,
+            val title: String,
+            val channel: String,
+            val evidence: YoutubePreviewTracker.Evidence,
+            val position: Double?,
+            val positionKey: String?,
+        )
+
+        val dm = resources.displayMetrics
+        val viewport = Rect(0, 0, dm.widthPixels, dm.heightPixels)
+        val rootBounds = Rect().also { root.getBoundsInScreen(it) }
+        if (!viewport.intersect(rootBounds)) {
+            ytPreviewTracker.reset()
+            lastFeedPositionKey = null
             return
         }
-        if (now - lastFeedSince < FEED_DWELL_MS) return
-        ytActivePlayback = false
-        // The dwell already elapsed watching it, so it counts.
-        recordYt(title, channel, seedMs = FEED_DWELL_MS)
+        val minWidth = (dm.widthPixels * 0.55).toInt()
+        val nodes = arrayListOf(FeedNode(root, -1, 0))
+        val miniIds = listOf(
+            "mini_player", "miniplayer", "minimized_player", "floating_player", "picture_in_picture",
+        )
+        val listClasses = listOf("RecyclerView", "ListView", "ScrollView")
+        val pauseIds = setOf("pause_button", "preview_pause_button", "pause")
+        val playIds = setOf("play_button", "preview_play_button", "play")
+        val controlIds = pauseIds + playIds + setOf(
+            "play_pause_button", "player_control_play_pause_replay_button",
+        )
+        val seekIds = setOf(
+            "seek_bar", "seekbar", "time_bar", "player_seekbar",
+            "player_progress_bar", "preview_progress", "playback_progress",
+        )
+        val clockIds = setOf("player_current_time", "current_time", "elapsed_time")
+        val pauseLabels = setOf("pause", "pause video", "pause playback", "pause preview")
+        val playLabels = setOf("play", "play video", "play preview", "resume", "resume video", "replay")
+        fun idOf(node: AccessibilityNodeInfo) =
+            node.viewIdResourceName.orEmpty().substringAfterLast('/').lowercase(Locale.ROOT)
+        fun isMiniPlayer(node: AccessibilityNodeInfo): Boolean {
+            val id = idOf(node)
+            return miniIds.any { id.contains(it) }
+        }
+        fun isList(node: AccessibilityNodeInfo): Boolean {
+            val cls = node.className?.toString().orEmpty()
+            return node.isScrollable || node.collectionInfo != null ||
+                listClasses.any { cls.contains(it) }
+        }
+        fun inside(index: Int, ancestor: Int): Boolean {
+            var cursor = index
+            while (cursor >= 0) {
+                if (cursor == ancestor) return true
+                cursor = nodes[cursor].parent
+            }
+            return false
+        }
+        fun clockPosition(text: String): Double? {
+            val parts = text.trim().split(':')
+            if (parts.size !in 2..3) return null
+            val values = parts.map { it.toIntOrNull() ?: return null }
+            if (values.any { it < 0 } || values.drop(1).any { it > 59 }) return null
+            return values.fold(0.0) { total, value -> total * 60 + value }
+        }
+
+        try {
+            var cursor = 0
+            while (cursor < nodes.size) {
+                val index = cursor++
+                val entry = nodes[index]
+                val node = entry.node
+                val cd = node.contentDescription?.toString().orEmpty()
+                if (isMiniPlayer(node) ||
+                    (cd.length in 8..220 && looksLikeVideoDesc(cd) && !node.refresh())
+                ) {
+                    entry.complete = false
+                    continue
+                }
+                val count = node.childCount
+                if (entry.depth >= 24 || count > 40) entry.complete = false
+                if (entry.depth >= 24) continue
+                for (i in 0 until minOf(count, 40)) {
+                    if (nodes.size >= 700) {
+                        entry.complete = false
+                        break
+                    }
+                    val child = node.getChild(i)
+                    if (child == null) entry.complete = false
+                    else nodes.add(FeedNode(child, index, entry.depth + 1))
+                }
+            }
+            for (i in nodes.lastIndex downTo 1) {
+                if (!nodes[i].complete) nodes[nodes[i].parent].complete = false
+            }
+
+            val descriptions = linkedMapOf<Int, Pair<String, String>>()
+            for ((index, entry) in nodes.withIndex()) {
+                val node = entry.node
+                if (!node.isVisibleToUser || isMiniPlayer(node) || isList(node)) continue
+                val cd = node.contentDescription?.toString()?.trim() ?: continue
+                if (cd.length !in 8..220 || !looksLikeVideoDesc(cd)) continue
+                val (title, channel) = parseFeedDescription(cd)
+                if (title == cd || title.length < 3 || title.lowercase(Locale.ROOT) in YT_NOISE ||
+                    YT_COUNT.matches(title) || title.all { it.isDigit() || it in ":., " }
+                ) continue
+                descriptions[index] = title to channel
+            }
+            if (descriptions.isNotEmpty()) {
+                ytActivePlayback = false
+                lastYtTitle = null
+                lastYtChannel = null
+                lastYtTickAt = 0L
+            }
+
+            val cards = linkedMapOf<Int, Int>()
+            for (index in descriptions.keys) {
+                var card = index
+                for (hop in 0..3) {
+                    if (card <= 0 || cards.size >= 12) break
+                    val entry = nodes[card]
+                    val node = entry.node
+                    if (isList(node) || isMiniPlayer(node)) break
+                    val bounds = Rect().also { node.getBoundsInScreen(it) }
+                    val visible = Rect(bounds)
+                    val singleTitle = descriptions.filterKeys { inside(it, card) }
+                        .values.distinct().size == 1
+                    val containsList = nodes.indices.any {
+                        it != card && inside(it, card) && isList(nodes[it].node)
+                    }
+                    if (entry.complete && node.isVisibleToUser && singleTitle && !containsList &&
+                        bounds.width() >= minWidth && bounds.height() >= bounds.width() * 0.3 &&
+                        bounds.height() <= minOf(viewport.height() * 0.8, bounds.width() * 1.3) &&
+                        visible.intersect(viewport) &&
+                        visible.height().toLong() * visible.width() >=
+                        bounds.height().toLong() * bounds.width() * 0.6
+                    ) cards[card] = index
+                    card = entry.parent
+                }
+            }
+
+            var best: Preview? = null
+            var bestRank = -1
+            var bestDistance = Int.MAX_VALUE
+            for ((card, titleIndex) in cards) {
+                val description = descriptions.getValue(titleIndex)
+                val bounds = Rect().also { nodes[card].node.getBoundsInScreen(it) }
+                var playing = false
+                var paused = false
+                var position: Double? = null
+                var positionKey: String? = null
+                var positionRank = 0
+                for ((index, entry) in nodes.withIndex()) {
+                    if (!inside(index, card)) continue
+                    val node = entry.node
+                    val id = idOf(node)
+                    val cls = node.className?.toString().orEmpty()
+                    val control = cls.endsWith("Button") || id in controlIds
+                    val seek = !id.contains("volume") && !id.contains("buffer") &&
+                        (cls.endsWith("SeekBar") || id in seekIds)
+                    val clock = id in clockIds
+                    if ((!control && !seek && !clock) || !node.refresh() || !node.isVisibleToUser) continue
+                    val rect = Rect().also { node.getBoundsInScreen(it) }
+                    if (rect.isEmpty || !bounds.contains(rect) || !Rect.intersects(viewport, rect)) continue
+                    val labels = listOf(node.contentDescription, node.text)
+                        .map { it?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty() }
+                    if (control && node.isEnabled && node.isClickable) {
+                        val unlabelled = labels.all { it.isEmpty() }
+                        if (labels.any { it in pauseLabels } || (unlabelled && id in pauseIds)) playing = true
+                        if (labels.any { it in playLabels } || (unlabelled && id in playIds)) paused = true
+                    }
+                    val range = if (seek) node.rangeInfo else null
+                    if (range != null && range.min.isFinite() && range.max.isFinite() &&
+                        range.current.isFinite() && range.max > range.min &&
+                        range.current in range.min..range.max && positionRank < 2
+                    ) {
+                        position = (range.current - range.min).toDouble()
+                        positionKey = "$id:$cls:${range.min}:${range.max}"
+                        positionRank = 2
+                    } else if (clock && positionRank < 1) {
+                        val elapsed = clockPosition(node.text?.toString().orEmpty())
+                            ?: clockPosition(node.contentDescription?.toString().orEmpty())
+                        if (elapsed != null) {
+                            position = elapsed
+                            positionKey = "$id:clock"
+                            positionRank = 1
+                        }
+                    }
+                }
+                val evidence = when {
+                    paused -> YoutubePreviewTracker.Evidence.PAUSED
+                    playing -> YoutubePreviewTracker.Evidence.PLAYING_CONTROL
+                    position != null -> YoutubePreviewTracker.Evidence.PLAYHEAD
+                    else -> YoutubePreviewTracker.Evidence.NONE
+                }
+                val rank = when (evidence) {
+                    YoutubePreviewTracker.Evidence.PLAYING_CONTROL -> 2
+                    YoutubePreviewTracker.Evidence.PLAYHEAD -> 1
+                    else -> continue
+                }
+                val distance = kotlin.math.abs(bounds.centerY() - viewport.centerY())
+                if (rank > bestRank || (rank == bestRank && distance < bestDistance)) {
+                    best = Preview(
+                        card, titleIndex, bounds, description.first, description.second,
+                        evidence, position, positionKey,
+                    )
+                    bestRank = rank
+                    bestDistance = distance
+                }
+            }
+            val preview = best
+            if (preview == null) {
+                ytPreviewTracker.reset()
+                lastFeedPositionKey = null
+                return
+            }
+            val cardNode = nodes[preview.cardIndex].node
+            val titleNode = nodes[preview.titleIndex].node
+            if (!cardNode.refresh() || !titleNode.refresh() ||
+                !cardNode.isVisibleToUser || !titleNode.isVisibleToUser ||
+                Rect().also { cardNode.getBoundsInScreen(it) } != preview.bounds ||
+                parseFeedDescription(titleNode.contentDescription?.toString().orEmpty()) !=
+                (preview.title to preview.channel)
+            ) {
+                ytPreviewTracker.reset()
+                lastFeedPositionKey = null
+                return
+            }
+            if (lastFeedPositionKey != preview.positionKey) ytPreviewTracker.reset()
+            lastFeedPositionKey = preview.positionKey
+            val credit = ytPreviewTracker.observe(
+                title = preview.title,
+                channel = preview.channel,
+                timestampMs = now,
+                evidence = preview.evidence,
+                position = preview.position,
+                visible = true,
+                mediaCovers = YoutubeWatch.covers(preview.title),
+            ) ?: return
+            YoutubeStore.record(title = credit.title, channel = credit.channel, addMs = credit.addMs)
+            val unsafe = ContentFilter.matchWords(credit.title.lowercase())
+            if (unsafe != null) {
+                ytPreviewTracker.reset()
+                blockVideo(credit.title, unsafe)
+                return
+            }
+            ContentWatch.video(this, credit.title, credit.channel)
+        } finally {
+            for (i in 1 until nodes.size) nodes[i].node.recycle()
+        }
     }
 
     /** Heuristic: a YouTube feed thumbnail's description mentions the channel /
@@ -534,28 +794,16 @@ class GuardNestAccessibilityService : AccessibilityService() {
         )
     }
 
-    /**
-     * Keeps accumulating watch time for the current video while it plays
-     * full-screen (when the on-screen title/metadata disappears). Only runs
-     * while a real watch page was last seen, YouTube is still foreground and the
-     * screen is on — so it won't count time after the child leaves or the screen
-     * locks.
-     */
+    // Preview polls run before media deferral and do not need accessibility events.
     private fun pumpYoutubeWatchTime() {
-        // The MediaSession source owns watch time whenever it's active (it keeps
-        // counting full-screen and in the background), so step aside for it.
+        captureYoutube(ForegroundApp.packageName, previewOnly = true)
         if (YoutubeWatch.mediaActive()) {
             ytActivePlayback = false
+            lastYtTickAt = 0L
             return
         }
         if (!ytActivePlayback) return
         val title = lastYtTitle ?: return
-        if (!Pkgs.isYoutube(ForegroundApp.packageName)) {
-            ytActivePlayback = false
-            return
-        }
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null && !pm.isInteractive) return // screen off — not watching
         recordYt(title, lastYtChannel ?: "")
     }
 
@@ -653,8 +901,8 @@ class GuardNestAccessibilityService : AccessibilityService() {
                 // device is offline) must NOT release protection, or a child
                 // could turn off the network and uninstall the app.
                 if (!doc.exists() && !doc.metadata.isFromCache) {
-                    ChildStore.clear(this)
                     DeviceLockdown.releaseForRemoval(this)
+                    ChildStore.clear(this)
                     WebFilterVpnService.stop(this)
                 }
             }
@@ -769,58 +1017,26 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * shows for a blocked site. Bouncing the child to the home screen is only
      * the fallback for when the overlay permission has been revoked.
      */
-    private fun blockApp(pkg: String) {
+    private fun guardAppAccess(pkg: String): Boolean {
+        if (!ChildStore.isPaired(this)) return false
+        val reason = AppAccessPolicy.reason(
+            pkg, packageName, BlockedApps.packages, Permissions.appMonitoringState(this),
+        ) ?: return false
         if (LockOverlay.canShow(this)) {
             LockOverlay.show(
                 this,
-                LockOverlay.APP_BLOCKED_TITLE,
-                LockOverlay.APP_BLOCKED_MESSAGE,
+                reason.title,
+                reason.message,
                 AlertLog.appLabel(this, pkg),
             )
-            return
+            return true
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
         val now = System.currentTimeMillis()
         if (now - lastToast > 2000) {
             lastToast = now
             Toast.makeText(
-                this, "This app is blocked by your parent.", Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    /**
-     * When the device is linked but a required protection has been switched off,
-     * the child may only use GuardNest and the system screens needed to restore
-     * it (Settings, permission dialogs, launcher). Any other app is bounced to
-     * the GuardNest permission screen — so the phone is unusable for normal apps
-     * until protection is fixed, while the fix path stays open.
-     *
-     * Returns true if it acted (the event is consumed).
-     */
-    private fun guardPermissionLockdown(pkg: String): Boolean {
-        if (!ChildStore.isPaired(this)) return false
-        if (Permissions.allGrantedCached(this)) return false
-        if (isAllowedDuringLockdown(pkg)) return false
-
-        // Kick out of the disallowed app and surface the permission screen.
-        performGlobalAction(GLOBAL_ACTION_HOME)
-        try {
-            startActivity(
-                Intent(this, MainActivity::class.java).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                )
-            )
-        } catch (_: Exception) {
-        }
-        val now = System.currentTimeMillis()
-        if (now - lastLockToast > 2500) {
-            lastLockToast = now
-            Toast.makeText(
-                this,
-                "Turn Maryada's permissions back on to use your apps.",
-                Toast.LENGTH_LONG
+                this, "${reason.title}. ${reason.message}", Toast.LENGTH_LONG
             ).show()
         }
         return true
@@ -1323,144 +1539,124 @@ class GuardNestAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Reads the browser's current address-bar text (URL-bar id first, then a
-     *  generic URL-like node fallback). */
+    // Only native toolbar fields are addresses; document links are never a fallback.
     private fun readBrowserAddress(root: AccessibilityNodeInfo, pkg: String): String? {
         // Each findAccessibilityNodeInfosByViewId is a binder round-trip, and
         // this used to try all ten ids on every window of every read. Remember
         // the one that worked for this browser and try it first.
         val known = urlBarIdCache[pkg]
         if (known != null) {
-            textOfViewId(root, known)?.let { return it }
+            addressOfViewId(root, known, pkg)?.let { return it }
         }
         for (id in URL_BAR_IDS) {
             val viewId = if (id.contains(":")) id else "$pkg:id/$id"
             if (viewId == known) continue
-            val text = textOfViewId(root, viewId)
+            val text = addressOfViewId(root, viewId, pkg)
             if (text != null) {
                 urlBarIdCache[pkg] = viewId
                 return text
             }
         }
-        return findUrlLikeHost(root)
+        return findToolbarAddress(root, pkg)
     }
 
-    private fun textOfViewId(root: AccessibilityNodeInfo, viewId: String): String? {
+    private fun addressOfViewId(root: AccessibilityNodeInfo, viewId: String, pkg: String): String? {
         val nodes = root.findAccessibilityNodeInfosByViewId(viewId)
         if (nodes.isNullOrEmpty()) return null
         for (node in nodes) {
+            if (!BrowserNodePolicy.isAddressField(
+                    pkg, node.packageName?.toString(), node.isVisibleToUser,
+                    insideWebDocument(node), knownToolbarId = true, editable = node.isEditable,
+                )
+            ) continue
             val text = node.text?.toString()
-            if (!text.isNullOrBlank()) return text
+            if (text != null && WebAddress.parse(text) != null) return text
         }
         return null
     }
 
-    /**
-     * Reads the browser address bar across ALL accessibility windows. Chrome
-     * (and most browsers) render the toolbar/URL-bar and the web content as
-     * SEPARATE windows, so [rootInActiveWindow] often returns only the web page
-     * — which is why a blocked site previously wasn't caught until a refresh
-     * shifted the active window. Scanning every window makes blocking immediate.
-     */
-    private fun readAnyBrowserAddress(pkg: String): String? {
-        try {
-            for (w in windows) {
-                val root = w.root ?: continue
-                val addr = readBrowserAddress(root, pkg)
-                if (addr != null) return addr
+    private fun readCurrentBrowserView(): BrowserView? {
+        if (!serviceConnected || !ChildStore.isPaired(this) || ChildStore.tempAccess(this)) return null
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (pm?.isInteractive == false || keyguard?.isKeyguardLocked == true) return null
+        return try {
+            val all = windows.orEmpty().sortedByDescending { it.layer }
+            val active = rootInActiveWindow ?: return null
+            val pkg = active.packageName?.toString() ?: return null
+            if (!ForegroundApp.isBrowser(pkg)) return null
+            if (pkg != WebFilter.DEFAULT_BROWSER) return null
+            val browserRoots = all.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .mapNotNull { window -> window.root?.takeIf { it.packageName?.toString() == pkg }?.let { window to it } }
+            val roots = (listOf(active) + browserRoots.filter {
+                it.first.isActive || it.first.isFocused || it.second.windowId == active.windowId
+            }.map { it.second }).distinctBy { it.windowId }
+            if (roots.any { isEditingAddressBar(it) }) return null
+            var candidates = roots.mapNotNull { root ->
+                readBrowserAddress(root, pkg)?.let { raw -> WebAddress.parse(raw)?.let { root to it } }
             }
-        } catch (_: Exception) {
-        }
-        val root = try {
-            rootInActiveWindow
-        } catch (_: Exception) {
-            null
-        } ?: return null
-        return readBrowserAddress(root, pkg)
-    }
-
-    /**
-     * Fast, continuous browser guard: while a browser is foreground, re-reads
-     * the address bar (across all windows) and blocks a filtered site
-     * immediately — so protection is near-instant instead of waiting for an
-     * accessibility event (which is why it previously only triggered on a
-     * manual refresh).
-     */
-    /**
-     * Updates [ForegroundApp] from the currently active/focused window. Relying
-     * only on TYPE_WINDOW_STATE_CHANGED events is unreliable on some OEMs (e.g.
-     * ColorOS/Realme), where opening an app can emit only content-changed events
-     * — leaving the foreground stuck on the previous app so the web guards never
-     * run. Reading the active window keeps the foreground package correct.
-     */
-    private fun refreshForegroundFromActiveWindow() {
-        val pkg = try {
-            windows?.firstOrNull { it.isActive }?.root?.packageName?.toString()
-                ?: windows?.firstOrNull { it.isFocused }?.root?.packageName?.toString()
-                ?: rootInActiveWindow?.packageName?.toString()
-        } catch (_: Exception) {
-            null
-        }
-        if (!pkg.isNullOrEmpty() && pkg != packageName) {
-            ForegroundApp.set(pkg)
-        }
-    }
-
-    /**
-     * True while the child is typing in the address bar.
-     *
-     * The omnibox holds input focus then, so its text is a half-typed guess and
-     * the suggestion list below it echoes those keystrokes back. Acting on
-     * either blocked the child mid-word, before any page had been opened. A
-     * field focused inside the page (a site's own search box) is deliberately
-     * not counted: it sits below the toolbar, and blocking must keep working
-     * while the child types there.
-     */
-    private fun isEditingAddressBar(): Boolean {
-        val toolbarBottom = resources.displayMetrics.heightPixels * 0.18
-        val rect = Rect()
-        try {
-            for (w in windows) {
-                val root = w.root ?: continue
-                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    ?: continue
-                if (!focused.isEditable) continue
-                val id = focused.viewIdResourceName
-                if (id != null && URL_BAR_IDS.any { id == it || id.endsWith(":id/$it") }) {
-                    return true
+            if (candidates.isEmpty()) {
+                candidates = browserRoots.mapNotNull { (_, root) ->
+                    if (isEditingAddressBar(root)) null else readBrowserAddress(root, pkg)?.let { raw ->
+                        WebAddress.parse(raw)?.let { root to it }
+                    }
                 }
-                focused.getBoundsInScreen(rect)
-                if (rect.top <= toolbarBottom) return true
             }
+            val focusedWindow = browserRoots.firstOrNull { it.first.isFocused }?.second?.windowId
+            val (toolbarId, address) = BrowserNodePolicy.selectAddress(
+                active.windowId, focusedWindow, candidates.map { it.first.windowId to it.second },
+            ) ?: return null
+            val toolbar = candidates.first { it.first.windowId == toolbarId }.first
+            ForegroundApp.set(pkg)
+            BrowserView(
+                BrowserPage(pkg, active.windowId, address),
+                listOf(active, toolbar).distinctBy { it.windowId },
+            )
         } catch (_: Exception) {
+            null
         }
-        return false
     }
+
+    private fun isEditingAddressBar(root: AccessibilityNodeInfo): Boolean {
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+        return focused.isEditable && !insideWebDocument(focused)
+    }
+
+    private fun isUrlBarId(id: String?): Boolean = id != null &&
+        URL_BAR_IDS.any { it.substringAfterLast('/') == id.substringAfterLast('/') }
+
+    private fun isWebDocument(node: AccessibilityNodeInfo): Boolean {
+        val type = node.className?.toString().orEmpty()
+        return type.contains("WebView") || type.contains("GeckoView")
+    }
+
+    private fun insideWebDocument(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        repeat(60) {
+            val n = current ?: return false
+            if (isWebDocument(n)) return true
+            current = n.parent
+        }
+        return true
+    }
+
+    private fun currentPageMatches(ticket: BrowserPageSession.Ticket): Boolean =
+        browserSession.isCurrent(ticket, readCurrentBrowserView()?.page)
 
     /** Returns true while a browser is foreground (so the caller polls fast). */
     private fun guardBrowserNow(captureYoutube: Boolean = false): Boolean {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null && !pm.isInteractive) {
+        val view = readCurrentBrowserView()
+        val ticket = browserSession.observe(view?.page)
+        if (view == null || ticket == null) {
             WebHistoryStore.endVisit()
             return false
         }
-        refreshForegroundFromActiveWindow()
-        val pkg = ForegroundApp.packageName
-        if (pkg.isEmpty() || !ForegroundApp.isBrowserForeground()) {
-            WebHistoryStore.endVisit()
-            return false
-        }
-        // Nothing is judged until the child has actually opened a page.
-        if (isEditingAddressBar()) return true
-        val addr = readAnyBrowserAddress(pkg)
-        if (addr != null) {
-            WebHistoryStore.recordVisit(addr)
-            WebHistoryStore.recordSearch(addr)
-            enforceWebFilter(addr)
-            if (captureYoutube) captureBrowserYoutube(addr)
-        }
-        // Also scan the page text for blocked keywords (throttled internally).
-        scanPageContent(addr)
+        val addr = "https://${view.page.address.key}"
+        WebHistoryStore.recordVisit(addr)
+        WebHistoryStore.recordSearch(addr)
+        if (enforceWebFilter(ticket)) return true
+        if (captureYoutube) captureBrowserYoutube(addr)
+        scanPageContent(view, ticket)
         return true
     }
 
@@ -1527,68 +1723,62 @@ class GuardNestAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /**
-     * Scans the view tree for a node whose text looks like a web address,
-     * preferring the editable omnibox or a node in the top toolbar (so we don't
-     * mistake an on-page link for the visited site). Bounded for performance.
-     */
-    private fun findUrlLikeHost(root: AccessibilityNodeInfo): String? {
-        val toolbarBottom = resources.displayMetrics.heightPixels * 0.18
-        var fallback: String? = null
+    private fun findToolbarAddress(root: AccessibilityNodeInfo, pkg: String): String? {
+        if (insideWebDocument(root)) return null
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var scanned = 0
-        val rect = Rect()
         while (queue.isNotEmpty() && scanned < 400) {
             val node = queue.removeFirst()
             scanned++
+            if (node.packageName?.toString() != pkg || !node.isVisibleToUser || isWebDocument(node)) continue
             val text = node.text?.toString()
-            if (!text.isNullOrBlank() && !text.contains(' ')) {
-                val host = hostOf(text)
-                if (host != null) {
-                    node.getBoundsInScreen(rect)
-                    // The omnibox is editable or sits in the top toolbar.
-                    if (node.isEditable || rect.top <= toolbarBottom) {
-                        return host
-                    }
-                    if (fallback == null) fallback = host
-                }
+            if (BrowserNodePolicy.isAddressField(
+                    pkg, node.packageName?.toString(), node.isVisibleToUser,
+                    insideDocument = false, knownToolbarId = false, editable = node.isEditable,
+                ) && text != null && WebAddress.parse(text) != null
+            ) {
+                return text
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { queue.add(it) }
             }
         }
-        return fallback
+        return null
     }
 
     /** Blocks the page (leaves the site) when the address-bar host is filtered
      *  by the parent's rule, contains a blocked brand keyword (e.g.
      *  parimatch.com, pornhub.com), or is YouTube (always blocked in the browser
      *  — the child should use the YouTube app instead). */
-    private fun enforceWebFilter(addressBarText: String) {
-        val host = hostOf(addressBarText) ?: return
+    private fun enforceWebFilter(ticket: BrowserPageSession.Ticket): Boolean {
+        val host = ticket.page.address.host
+        if (ContentFilter.isAllowedDomain(host)) return false
         val youtubeWeb = WebFilter.isYoutubeWeb(host)
-        // A vouched-for domain still answers to the category blocklists below,
-        // so allowing one by mistake cannot open a known bad site.
         val vouched = ContentFilter.isAllowedDomain(host)
-        val brandHit = if (vouched) null else ContentFilter.matchHost(host)
+        val brandHit = if (vouched || !WebFilter.enabled) null else ContentFilter.matchHost(host)
         val filterReason = WebFilter.reasonFor(host)
         if (!youtubeWeb && filterReason == null && brandHit == null) {
-            // Every local list passed. A family-safe resolver knows far more
-            // adult sites than the lists ever will, so ask it too (cached,
-            // off-thread); a refusal blocks the page like any other hit.
-            if (!vouched && !WebFilter.isSearchEngine(host)) {
-                FamilyDnsCheck.check(host, { ytHandler.post(it) }) {
-                    blockByFamilyDns(host)
+            val network = currentNetworkKey()
+            if (WebFilter.enabled && !vouched && !WebFilter.isSearchEngine(host) && network != null) {
+                FamilyDnsCheck.check(host, network, { ytHandler.post(it) }) {
+                    if (currentNetworkKey() == network) blockByFamilyDns(ticket)
                 }
             }
-            return
+            return false
         }
-        // Show the block page (it bounces off the unsafe page first).
+        val source = when {
+            youtubeWeb -> "YouTube browser rule"
+            filterReason == WebFilter.REASON_BLOCKLIST -> "Parent's block list"
+            filterReason != null -> "Category list: $filterReason"
+            else -> "Domain keyword rule"
+        }
+        if (!currentPageMatches(ticket)) return false
         showBlockPage(
             host,
             if (youtubeWeb) "YouTube works in the app, not the browser."
-            else "Hare Krishna, this website may not be safe for you"
+            else "Hare Krishna, this website may not be safe for you",
+            source = source,
         )
         // Prefer a real category over "the parent listed it", so a gambling site
         // reads as Gambling however it was caught.
@@ -1605,8 +1795,8 @@ class GuardNestAccessibilityService : AccessibilityService() {
         WebHistoryStore.recordBlocked(host, category)
         val reason = when {
             youtubeWeb -> "YouTube is only allowed in the app"
-            brandHit != null -> "matched \u201C$brandHit\u201D"
-            else -> "on your block list"
+            filterReason != null -> source
+            else -> "domain keyword: \u201C$brandHit\u201D"
         }
         AlertLog.log(
             this, "blockedWebsite",
@@ -1614,24 +1804,25 @@ class GuardNestAccessibilityService : AccessibilityService() {
             throttleKey = "site:$host",
             category = category,
         )
+        return true
     }
 
-    /**
-     * A family-safe resolver refused [host] after the local lists let it
-     * through. The answer arrives asynchronously, so the child may already
-     * have moved on: only the page still showing that host is blocked.
-     */
-    private fun blockByFamilyDns(host: String) {
-        if (!ForegroundApp.isBrowserForeground()) return
-        val current = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
-        if (current != host && (current == null || !current.endsWith(".$host"))) return
-        showBlockPage(host, "Hare Krishna, this website may not be safe for you")
-        WebHistoryStore.recordBlocked(host, FAMILY_DNS_CATEGORY)
+    private fun currentNetworkKey(): String? = try {
+        (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.activeNetwork?.toString()
+    } catch (_: Exception) { null }
+
+    private fun blockByFamilyDns(ticket: BrowserPageSession.Ticket) {
+        val host = ticket.page.address.host
+        if (!WebFilter.enabled || ContentFilter.isAllowedDomain(host) || WebFilter.isSearchEngine(host) ||
+            !currentPageMatches(ticket)
+        ) return
+        showBlockPage(host, "Hare Krishna, this website may not be safe for you", source = "Confirmed DNS filtering")
+        WebHistoryStore.recordBlocked(host, WebFilter.REASON_CONTENT)
         AlertLog.log(
             this, "blockedWebsite",
-            "Blocked $host (flagged by safe browsing)",
+            "Blocked $host (two DNS filters refused; unfiltered lookup succeeded)",
             throttleKey = "site:$host",
-            category = FAMILY_DNS_CATEGORY,
+            category = WebFilter.REASON_CONTENT,
         )
     }
 
@@ -1649,10 +1840,13 @@ class GuardNestAccessibilityService : AccessibilityService() {
         host: String?,
         message: String,
         title: String = "",
+        source: String = "Browser policy",
     ) {
         val now = System.currentTimeMillis()
         if (now - lastBlockPageAt < 1200) return
         lastBlockPageAt = now
+        browserSession.invalidate()
+        browserContentDirty = true
         performGlobalAction(GLOBAL_ACTION_BACK)
         try {
             startActivity(
@@ -1661,76 +1855,83 @@ class GuardNestAccessibilityService : AccessibilityService() {
                     .putExtra(BlockActivity.EXTRA_HOST, host ?: "")
                     .putExtra(BlockActivity.EXTRA_MESSAGE, message)
                     .putExtra(BlockActivity.EXTRA_TITLE, title)
+                    .putExtra(BlockActivity.EXTRA_REASON, "$source · build ${appBuildCode()}")
             )
         } catch (_: Exception) {
         }
     }
 
+    private fun appBuildCode(): Long = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionCode.toLong()
+    } catch (_: Exception) { 0L }
+
     private var lastContentScan = 0L
+    private var lastContentTicket: BrowserPageSession.Ticket? = null
 
     /** Set by every browser accessibility event; the page-text walk only runs
      *  while this is set, so a page the child is merely reading costs nothing. */
     @Volatile private var browserContentDirty = true
 
-    /**
-     * Scans the browser's *visible page text* for unsafe content and bounces
-     * out of the page if it matches ([ContentFilter]). This is content-based
-     * blocking that works on HTTPS (it reads the rendered text, not the network)
-     * and complements the URL/host filter. Reads text across ALL windows — the
-     * browser toolbar and the web page are separate windows, so reading only the
-     * active window would miss the page's own text. Throttled for performance.
-     *
-     * [addr] is the address bar as the caller already read it (null when none).
-     */
-    private fun scanPageContent(addr: String?) {
-        val now = System.currentTimeMillis()
+    private fun scanPageContent(view: BrowserView, ticket: BrowserPageSession.Ticket) {
+        if (!WebFilter.enabled) return
+        val now = SystemClock.elapsedRealtime()
         if (now - lastContentScan < 250L) return
-        // Only scan an actually-loaded web page. When there's no clear host the
-        // child is typing in the search bar / on a new-tab or suggestions view —
-        // never block that. Also skip search-engine result pages (link lists).
-        val curHost = hostOf(addr ?: "")
-        if (curHost == null || WebFilter.isSearchEngine(curHost)) return
-        // Reference and scripture sites discuss what this scan looks for, so a
-        // vouched-for domain is not read at all.
-        if (ContentFilter.isAllowedDomain(curHost)) return
-        if (!browserContentDirty) return
+        val host = view.page.address.host
+        if (WebFilter.isSearchEngine(host) || ContentFilter.isAllowedDomain(host)) return
+        if (!browserContentDirty && ticket == lastContentTicket && now - lastContentScan < 2000L) return
         browserContentDirty = false
         lastContentScan = now
-        // Match each window's text independently so one text-heavy window can't
-        // use up the character budget before the page's own window is scanned.
-        var hit: String? = null
-        try {
-            for (w in windows) {
-                val r = w.root ?: continue
-                val t = collectText(r, StringBuilder(), 0).toString().lowercase()
-                hit = ContentFilter.match(t)
-                if (hit != null) break
-            }
-        } catch (_: Exception) {
-        }
-        if (hit == null) {
-            val root = try {
-                rootInActiveWindow
-            } catch (_: Exception) {
-                null
-            } ?: return
-            hit = ContentFilter.match(
-                collectText(root, StringBuilder(), 0).toString().lowercase()
-            )
-        }
-        val matched = hit ?: return
-        val host = curHost
+        lastContentTicket = ticket
+        val matched = pageDocuments(view).firstNotNullOfOrNull { root ->
+            ContentFilter.match(visiblePageText(root, view.page.packageName).lowercase(Locale.ROOT))
+        } ?: return
+        if (!WebFilter.enabled || !currentPageMatches(ticket) || ContentFilter.isAllowedDomain(host)) return
         val category = ContentFilter.categoryOf(matched)
             ?: WebFilter.categoryHint(host)
             ?: WebFilter.REASON_CONTENT
-        showBlockPage(host, "Hare Krishna, this website may not be safe for you")
+        showBlockPage(host, "Hare Krishna, this website may not be safe for you", source = "Page-text rule: $category")
         WebHistoryStore.recordBlocked(host, category)
         AlertLog.log(
             this, "blockedWebsite",
-            "Blocked $host (unsafe content: \u201C$matched\u201D)",
+            "Blocked $host (page text matched \u201C$matched\u201D)",
             throttleKey = "content:$host",
             category = category,
         )
+    }
+
+    private fun pageDocuments(view: BrowserView): List<AccessibilityNodeInfo> {
+        val found = ArrayList<AccessibilityNodeInfo>()
+        val pending = ArrayDeque(view.roots)
+        var remaining = 800
+        while (pending.isNotEmpty() && remaining-- > 0) {
+            val node = pending.removeFirst()
+            if (!node.isVisibleToUser || node.packageName?.toString() != view.page.packageName) continue
+            if (isWebDocument(node)) {
+                found.add(node)
+            } else {
+                for (i in 0 until node.childCount) node.getChild(i)?.let { pending.add(it) }
+            }
+        }
+        return found
+    }
+
+    private fun visiblePageText(root: AccessibilityNodeInfo, pkg: String): String {
+        val out = StringBuilder()
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        var remaining = 800
+        while (pending.isNotEmpty() && remaining-- > 0 && out.length < 4000) {
+            val node = pending.removeFirst()
+            if (!node.isVisibleToUser || node.packageName?.toString() != pkg ||
+                node.isEditable || isUrlBarId(node.viewIdResourceName)
+            ) continue
+            val text = node.text?.toString()?.takeIf { it.isNotBlank() }
+                ?: node.contentDescription?.toString()
+            if (text != null) out.append(text.take(4000 - out.length)).append(' ')
+            for (i in 0 until node.childCount) node.getChild(i)?.let { pending.add(it) }
+        }
+        return out.toString()
     }
 
     /**
@@ -1741,46 +1942,77 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * (API 30+), so there's no MediaProjection consent / cast icon.
      */
     private fun guardBrowserImageNow(): Boolean {
+        if (!WebFilter.enabled) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
-        if (!ChildStore.isPaired(this)) return false
-        val pkg = ForegroundApp.packageName
-        if (pkg.isEmpty() || !ForegroundApp.isBrowserForeground()) {
+        val view = readCurrentBrowserView()
+        val ticket = browserSession.observe(view?.page)
+        if (view == null || ticket == null) {
             lastFrameSig = 0L
             staticFrames = 0
             return false
         }
-        val now = System.currentTimeMillis()
-        if (imgShotInFlight || now - lastImgShot < IMAGE_GUARD_MS) return true
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null && !pm.isInteractive) return false // screen off — nothing to scan
-        // The result would be thrown away for these pages anyway (see
-        // blockOcrContent), so the screenshot and OCR are not paid for.
-        val host = hostOf(readAnyBrowserAddress(pkg) ?: "")
-        if (host == null || WebFilter.isSearchEngine(host) ||
-            ContentFilter.isAllowedDomain(host)
-        ) {
-            return true
+        val host = view.page.address.host
+        if (WebFilter.isSearchEngine(host) || ContentFilter.isAllowedDomain(host)) return true
+        val now = SystemClock.elapsedRealtime()
+        if (imageRequest != null || now - lastImgShot < IMAGE_GUARD_MS) return true
+        val bounds = pageScreenshotBounds(view) ?: return true
+        if (ticket != lastOcrTicket) {
+            lastFrameSig = 0L
+            staticFrames = 0
+            lastOcrTicket = ticket
         }
+        val request = ImageRequest(ticket, bounds, now)
         lastImgShot = now
-        imgShotInFlight = true
+        imageRequest = request
         try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
-                        onImageShot(screenshot)
+                        onImageShot(screenshot, request)
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        imgShotInFlight = false
+                        finishImageRequest(request)
                     }
                 }
             )
         } catch (_: Exception) {
-            imgShotInFlight = false
+            finishImageRequest(request)
         }
         return true
+    }
+
+    private fun pageScreenshotBounds(view: BrowserView): Rect? {
+        val documents = pageDocuments(view)
+        if (documents.size != 1) return null
+        val bounds = Rect().also { documents.single().getBoundsInScreen(it) }
+        if (bounds.isEmpty) return null
+        val visibleWindows = windows.orEmpty()
+        val browserLayer = visibleWindows.firstOrNull { it.id == view.page.windowId }?.layer ?: return null
+        for (window in visibleWindows) {
+            if (window.layer <= browserLayer) continue
+            val owner = window.root?.packageName?.toString()
+            if (owner == view.page.packageName) continue
+            val other = Rect().also { window.getBoundsInScreen(it) }
+            if (Rect.intersects(bounds, other)) return null
+        }
+        return bounds
+    }
+
+    private fun isCurrentImageRequest(request: ImageRequest): Boolean {
+        if (!WebFilter.enabled) return false
+        if (imageRequest !== request || SystemClock.elapsedRealtime() - request.startedAt > 15_000L) return false
+        val view = readCurrentBrowserView()
+        if (!browserSession.isCurrent(request.ticket, view?.page) || view == null) return false
+        val host = view.page.address.host
+        return !ContentFilter.isAllowedDomain(host) && !WebFilter.isSearchEngine(host) &&
+            pageScreenshotBounds(view) == request.bounds
+    }
+
+    private fun finishImageRequest(request: ImageRequest) {
+        if (imageRequest === request) imageRequest = null
     }
 
     /**
@@ -1792,18 +2024,34 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * system-wide.
      */
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun onImageShot(screenshot: ScreenshotResult) {
+    private fun onImageShot(screenshot: ScreenshotResult, request: ImageRequest) {
         val buffer = screenshot.hardwareBuffer
+        if (!isCurrentImageRequest(request)) {
+            buffer.close()
+            finishImageRequest(request)
+            return
+        }
+        var working: Bitmap? = null
+        var hardware: Bitmap? = null
         val bmp: Bitmap? = try {
-            val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-            val copy = hw?.copy(Bitmap.Config.ARGB_8888, false)
-            hw?.recycle()
-            // Page text is comfortably legible to the recogniser at this width,
-            // and it runs on a quarter of the pixels of a full 1080p frame.
+            hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+            working = hardware?.copy(Bitmap.Config.ARGB_8888, false)
+            working?.let { full ->
+                val crop = Rect(request.bounds)
+                if (crop.intersect(0, 0, full.width, full.height)) {
+                    val page = Bitmap.createBitmap(full, crop.left, crop.top, crop.width(), crop.height())
+                    if (page !== full) full.recycle()
+                    working = page
+                } else {
+                    full.recycle()
+                    working = null
+                }
+            }
+            val copy = working
             if (copy != null && copy.width > OCR_MAX_WIDTH) {
                 val scaled = Bitmap.createScaledBitmap(
                     copy, OCR_MAX_WIDTH,
-                    (copy.height.toLong() * OCR_MAX_WIDTH / copy.width).toInt(), true,
+                    (copy.height.toLong() * OCR_MAX_WIDTH / copy.width).toInt().coerceAtLeast(1), true,
                 )
                 if (scaled !== copy) copy.recycle()
                 scaled
@@ -1811,15 +2059,17 @@ class GuardNestAccessibilityService : AccessibilityService() {
                 copy
             }
         } catch (_: Exception) {
+            working?.takeUnless { it.isRecycled }?.recycle()
             null
         } finally {
+            hardware?.recycle()
             try {
                 buffer.close()
             } catch (_: Exception) {
             }
         }
         if (bmp == null) {
-            imgShotInFlight = false
+            finishImageRequest(request)
             return
         }
 
@@ -1829,100 +2079,113 @@ class GuardNestAccessibilityService : AccessibilityService() {
         if (sig != 0L && sig == lastFrameSig) {
             if (staticFrames < IMAGE_GUARD_MAX_SHIFT) staticFrames++
             bmp.recycle()
-            imgShotInFlight = false
+            finishImageRequest(request)
             return
         }
         staticFrames = 0
-        lastFrameSig = sig
 
         // OCR the rendered page and block on any unsafe word ([ContentFilter]).
         try {
             textRecognizer.process(InputImage.fromBitmap(bmp, 0))
                 .addOnSuccessListener { result ->
                     try {
-                        val hit = ContentFilter.match(result.text.lowercase())
-                        if (hit != null) blockOcrContent(hit)
+                        if (isCurrentImageRequest(request)) {
+                            lastFrameSig = sig
+                            val hit = ContentFilter.match(result.text.lowercase(Locale.ROOT))
+                            if (hit != null) blockOcrContent(request, hit)
+                        }
                     } catch (_: Exception) {
                     }
                     bmp.recycle()
-                    imgShotInFlight = false
+                    finishImageRequest(request)
                 }
                 .addOnFailureListener {
                     bmp.recycle()
-                    imgShotInFlight = false
+                    finishImageRequest(request)
                 }
         } catch (_: Exception) {
             bmp.recycle()
-            imgShotInFlight = false
+            finishImageRequest(request)
         }
     }
 
     /** Leaves the current page and logs an alert after OCR reads an unsafe word
      *  that the on-screen accessibility text tree didn't expose. */
-    private fun blockOcrContent(matched: String) {
-        val host = hostOf(readAnyBrowserAddress(ForegroundApp.packageName) ?: "")
-        // Only block a real loaded page — not the search bar / suggestions (no
-        // host) and not search-engine result pages (they only list links).
-        if (host == null || WebFilter.isSearchEngine(host)) return
+    private fun blockOcrContent(request: ImageRequest, matched: String) {
+        if (!isCurrentImageRequest(request)) return
+        val host = request.ticket.page.address.host
         val category = ContentFilter.categoryOf(matched)
             ?: WebFilter.categoryHint(host)
             ?: WebFilter.REASON_CONTENT
-        showBlockPage(host, "Hare Krishna, this website may not be safe for you")
+        showBlockPage(host, "Hare Krishna, this website may not be safe for you", source = "Screenshot-text rule: $category")
         WebHistoryStore.recordBlocked(host, category)
         AlertLog.log(
             this, "blockedWebsite",
-            "Blocked $host (unsafe content: \u201C$matched\u201D)",
+            "Blocked $host (screenshot text matched \u201C$matched\u201D)",
             throttleKey = "content:$host",
             category = category,
         )
     }
 
     /** Extracts a bare host from an address-bar value, or null if it's a query. */
-    private fun hostOf(raw: String): String? {
-        var s = raw.trim().lowercase()
-        if (s.isEmpty() || s.contains(' ')) return null // a search query, not a URL
-        s = s.removePrefix("https://").removePrefix("http://")
-        s = s.substringBefore('/').substringBefore('?').substringBefore('#')
-        s = s.substringBefore(':') // strip any port
-        s = s.removePrefix("www.")
-        return if (s.isEmpty() || !s.contains('.')) null else s
-    }
+    private fun hostOf(raw: String): String? = WebAddress.parse(raw)?.host?.removePrefix("www.")
 
     override fun onInterrupt() {}
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceConnected = true
+        browserSession.invalidate()
+        imageRequest = null
         AccessibilityController.service = this
+        EnforcementService.restoreTemporaryAccessIfRecovered(this)
+        TempAccessNotice.sync(this)
         // One hook covers both browser searches and the YouTube app's search
         // box: the store funnels every capture through the same de-duplicated
         // path, so an open results page alerts once rather than per event.
         WebHistoryStore.onSearch = { query, engine -> checkSearch(query, engine) }
-        // The stall clock has to stop the moment events flow again, or a kill
-        // that repaired itself would still trip the lockbox 10 minutes later.
         ChildStore.setAccessibilityStallSince(this, 0L)
         Permissions.invalidateCache()
-        // If the child is coming back from Temporary Access, re-enabling
-        // accessibility is the "restore protection" signal — lift the call-log/
-        // SMS denials right away so monitoring resumes without waiting for a tick.
-        EnforcementService.restoreTempAccessIfRecovered(this)
+        ytPreviewTracker.reset()
+        lastFeedScanAt = 0L
+        lastFeedPositionKey = null
+        ytActivePlayback = false
+        lastYtTickAt = 0L
+        ytHandler.removeCallbacks(ytPump)
         ytHandler.postDelayed(ytPump, YT_PUMP_MS)
         ytHandler.postDelayed(browserGuard, BROWSER_GUARD_MS)
         ytHandler.postDelayed(imageGuard, IMAGE_GUARD_MS)
     }
 
     override fun onDestroy() {
+        serviceConnected = false
+        browserSession.invalidate()
+        imageRequest = null
         WebHistoryStore.endVisit()
         AccessibilityController.service = null
         ytHandler.removeCallbacks(ytPump)
+        ytPreviewTracker.reset()
+        lastFeedScanAt = 0L
+        lastFeedPositionKey = null
+        ytActivePlayback = false
+        lastYtTickAt = 0L
         ytHandler.removeCallbacks(browserGuard)
         ytHandler.removeCallbacks(imageGuard)
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        serviceConnected = false
+        browserSession.invalidate()
+        imageRequest = null
         WebHistoryStore.endVisit()
         AccessibilityController.service = null
         ytHandler.removeCallbacks(ytPump)
+        ytPreviewTracker.reset()
+        lastFeedScanAt = 0L
+        lastFeedPositionKey = null
+        ytActivePlayback = false
+        lastYtTickAt = 0L
         ytHandler.removeCallbacks(browserGuard)
         ytHandler.removeCallbacks(imageGuard)
         return super.onUnbind(intent)
@@ -1970,8 +2233,8 @@ class GuardNestAccessibilityService : AccessibilityService() {
 
         /** Max gap between YouTube captures still counted as continuous watching. */
         const val YT_MAX_GAP_MS = 15_000L
-        /** How often the watch-time pump ticks while a video plays full-screen. */
-        const val YT_PUMP_MS = 8_000L
+        // Foreground preview scans and watch-time ticks share a two-second cadence.
+        const val YT_PUMP_MS = 2_000L
         /** How often the browser guard re-checks the address bar for blocked sites. */
         const val BROWSER_GUARD_MS = 400L
         /** How often it looks again while no browser is open. */
@@ -1984,12 +2247,6 @@ class GuardNestAccessibilityService : AccessibilityService() {
         const val IMAGE_GUARD_MAX_SHIFT = 2
         const val IMAGE_GUARD_MAX_MS = IMAGE_GUARD_MS shl IMAGE_GUARD_MAX_SHIFT
         const val OCR_MAX_WIDTH = 720
-        // The family resolvers classify adult content; the parent app already
-        // labels this category.
-        const val FAMILY_DNS_CATEGORY = "adult"
-        /** How long a feed video must stay centred before it counts as watched
-         *  — only videos actually watched (>30s), not scrolled past, are logged. */
-        const val FEED_DWELL_MS = 30_000L
         /** How long a Short must stay on screen before it counts as watched. */
         const val SHORT_DWELL_MS = 3_000L
 

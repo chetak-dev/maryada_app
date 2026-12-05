@@ -5,9 +5,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.admin.DevicePolicyManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -28,6 +30,8 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.SetOptions
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -62,14 +66,15 @@ class EnforcementService : Service() {
     private val listeners = mutableListOf<ListenerRegistration>()
     private var currentBlocked: Set<String> = emptySet()
 
-    // App rules come from two places, kept separate so they can be merged:
-    //  - family-wide "common" rules: families/{fid}/appRules
-    //  - this child's own rules:     families/{fid}/children/{cid}/appRules
-    // An app is blocked if EITHER blocks it; banking-allow is the union too.
-    private var familyBlocked: Set<String> = emptySet()
-    private var childBlocked: Set<String> = emptySet()
-    private var familyBankingAllowed: Set<String> = emptySet()
-    private var childBankingAllowed: Set<String> = emptySet()
+    // Either rule scope can block an app; legacy banking flags never override it.
+    private var explicitAppRules = ExplicitAppRulesSnapshot("", "")
+    private var explicitRulesPersisted = false
+    private var installedAccessPackages: Set<String> = emptySet()
+    private var monitoringState = AppMonitoringState(accessibility = true, notifications = true)
+    private var automaticBlocked: Set<String> = emptySet()
+    private var lastAccessCheck = 0L
+    private var lastAppliedAutomatic: Set<String>? = null
+    private var lastReportedTemporaryAccess: Boolean? = null
 
     @Volatile
     private var rule = ScreenTimeRule()
@@ -91,10 +96,11 @@ class EnforcementService : Service() {
                 reportMessages()
                 reportYoutubeHistory()
                 reportAppCalls()
-                restoreTempAccessIfRecovered(this@EnforcementService)
+                restoreTemporaryAccessIfRecovered(this@EnforcementService)
+                applyMergedAppRules()
                 TempAccessNotice.sync(this@EnforcementService)
+                UpdateReminder.sync(this@EnforcementService)
                 SetupNotice.sync(this@EnforcementService)
-                enforceLockbox()
                 checkForUpdate()
             } catch (t: Throwable) {
                 // Never let one failing task kill the loop, but do record it — a
@@ -109,6 +115,14 @@ class EnforcementService : Service() {
     override fun onCreate() {
         super.onCreate()
         startAsForeground()
+        WebFilter.updatePolicy(
+            enabled = ChildStore.safeBrowsingEnabled(this), blockOtherBrowsers = true,
+            categories = WebFilter.PROTECTIVE_CATEGORIES,
+        )
+        explicitAppRules = ChildStore.explicitAppRules(this)
+        currentBlocked = explicitAppRules.blocked + explicitAppRules.suspensionCandidates
+        BlockedApps.packages = explicitAppRules.blocked
+        applyMergedAppRules()
         YoutubeStore.init(this)
         WebHistoryStore.init(this)
         MessageStore.init(this)
@@ -135,6 +149,10 @@ class EnforcementService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        handler.post {
+            syncAppAccess(force = true)
+            guardForeground()
+        }
         return START_STICKY // restart if the OS kills us
     }
 
@@ -415,9 +433,7 @@ class EnforcementService : Service() {
                 "Bedtime: ${fmtTime(rule.bedtimeStart)} \u2013 ${fmtTime(rule.bedtimeEnd)}\n" +
                 "Ask your parent if you need the phone."
         }
-        if (!lock && !ChildStore.lockboxActive(this)) {
-            LockOverlay.hide(this, force = true)
-        }
+        if (!lock) guardForeground()
     }
 
     private var lastHeartbeat = 0L
@@ -440,7 +456,10 @@ class EnforcementService : Service() {
     /** Periodically tells the parent this device is online (throttled). */
     private fun heartbeat() {
         val now = System.currentTimeMillis()
-        if (now - lastHeartbeat < heartbeatMs) return
+        // Report often once removable, so the parent can tell an uninstall from a quiet phone.
+        val interval = if (DeviceLockdown.isAdminActive(this)) heartbeatMs
+            else minOf(heartbeatMs, MIN_HEARTBEAT_MS)
+        if (now - lastHeartbeat < interval) return
         lastHeartbeat = now
         val familyId = ChildStore.familyId(this) ?: return
         val childId = ChildStore.childId(this) ?: return
@@ -452,6 +471,18 @@ class EnforcementService : Service() {
             // check-ins. permissionsOk was previously only set at pairing.
             "protections" to protectionsMap(),
             "permissionsOk" to Permissions.allGranted(this),
+            "safeBrowsingEnabled" to WebFilter.enabled,
+            "lockboxActive" to false,
+            "lockboxSince" to null,
+            "temporaryAccessActive" to ChildStore.tempAccess(this),
+            "temporaryAccessSince" to ChildStore.temporaryAccessSince(this).takeIf { it > 0L }?.let { Date(it) },
+            "permissionLockedApps" to automaticBlocked.filter {
+                AppAccessPolicy.reason(it, packageName, emptySet(), monitoringState) != AppRestriction.OTHER_BROWSER
+            },
+            "deviceOwner" to DeviceLockdown.isDeviceOwner(this),
+            "selectiveLockEnforcementAvailable" to (DeviceLockdown.isDeviceOwner(this) ||
+                (Permissions.hasUsageAccess(this) && Permissions.hasOverlay(this)) ||
+                (Permissions.hasAccessibility(this) && Permissions.accessibilityBound(this))),
             // Installed app version, so the parent can spot devices that
             // haven't taken the latest OTA update.
             "appVersionCode" to appVersionCode(),
@@ -521,6 +552,7 @@ class EnforcementService : Service() {
     private fun deviceRecord(payload: Map<String, Any?>): Pair<String, Map<String, Any?>>? {
         val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return null
         val record = payload.toMutableMap()
+        record.putAll(UpdateReminder.status(this))
         record["platform"] = "android"
         record["deviceUid"] = uid
         record["deviceModel"] = "${Build.MANUFACTURER} ${Build.MODEL}"
@@ -537,6 +569,7 @@ class EnforcementService : Service() {
 
     /** Live grant state of each required protection (true == granted). */
     private fun protectionsMap(): Map<String, Boolean> = mapOf(
+        "safeBrowsing" to WebFilter.enabled,
         "accessibility" to Permissions.hasAccessibility(this),
         // Granted but not running. Vivo/Oppo/Xiaomi kill the accessibility
         // service without clearing its switch, so monitoring is dead while the
@@ -553,19 +586,12 @@ class EnforcementService : Service() {
         "overlay" to Permissions.hasOverlay(this),
     )
 
-    /**
-     * Puts a killed accessibility service back. The stall clock itself is kept
-     * by [Permissions.accessibilityOk], which every enforcement path already
-     * consults; this is only the repair attempt.
-     */
+    // Repair only a service whose accessibility grant is still present.
     private fun guardAccessibility() {
         if (!ChildStore.isPaired(this)) return
         if (!Permissions.hasAccessibility(this)) return
         if (Permissions.accessibilityBound(this)) return
         if (ChildStore.tempAccess(this)) return
-        // Silent repair when the install was granted WRITE_SECURE_SETTINGS at
-        // provisioning; otherwise the grace period runs out and the lockbox
-        // makes the child fix it.
         if (AccessibilityGuard.recover(this)) {
             Permissions.invalidateCache()
         }
@@ -586,9 +612,6 @@ class EnforcementService : Service() {
     } catch (_: Exception) {
         ""
     }
-
-    private fun offProtections(): List<String> =
-        protectionsMap().filterValues { !it }.keys.toList()
 
     private var lastLocationReport = 0L
     private var lastUpdateCheck = 0L
@@ -914,96 +937,62 @@ class EnforcementService : Service() {
             }
     }
 
-    private var lastPermPrompt = 0L
+    // Release only recorded legacy packages after both explicit scopes are trusted.
+    private fun migrateLegacyLockbox() {
+        val restored = restoreLegacyTemporaryAccess(this)
+        if (ChildStore.legacyLockboxMigrated(this)) return
+        if (!explicitRulesPersisted) return
+        if (!explicitAppRules.matches(ChildStore.familyId(this), ChildStore.childId(this))) return
+        val legacy = ChildStore.lockboxSuspended(this)
+        val tracked = ChildStore.selectiveSuspensions(this)
+        val retained = tracked + (legacy intersect automaticBlocked)
+        if (retained != tracked && !ChildStore.saveSelectiveSuspensions(this, retained)) return
+        val released = reconcileLegacySuspensions(
+            explicitAppRules, legacy, explicitAppRules.blocked + automaticBlocked,
+        ) { packages -> AppBlocker.clearBlocked(this, packages) }
+        if (!released) return
+        if (!restored) return
+        if (!ChildStore.finishLegacyLockboxMigration(this)) {
+            Diag.warn(this, "migrateLegacyLockbox", IllegalStateException("Cleanup not persisted"))
+        }
+    }
 
-    /**
-     * "Banking mode" / lockbox — the core of GuardNest's tamper handling.
-     *
-     * While every required protection is granted, the child uses the phone
-     * normally. The moment one is turned off — e.g. the child disables the
-     * accessibility service so a strict banking / UPI app will run — we suspend
-     * every app except the parent's allow-list ([SensitiveApps]) plus the
-     * essentials needed to navigate and re-grant permissions. Turning the
-     * protections back on restores everything automatically.
-     *
-     * This runs in the always-on foreground service and enforces via Device
-     * Owner app-suspension, so it keeps working even when accessibility is off
-     * (which is exactly when the child would otherwise escape monitoring).
-     */
-    private fun enforceLockbox() {
+    private fun syncAppAccess(force: Boolean = false) {
         if (!ChildStore.isPaired(this)) return
-        val allOk = Permissions.allGranted(this)
-        val active = ChildStore.lockboxActive(this)
-        when {
-            !allOk -> applyLockbox(firstEntry = !active)
-            active -> releaseLockbox()
-        }
-    }
-
-    /**
-     * Suspends every non-allowed app. Idempotent: safe to re-assert each tick,
-     * which self-heals against a newly installed app or an app-rules race.
-     */
-    private fun applyLockbox(firstEntry: Boolean) {
-        val launchable = AppBlocker.launchableApps(this).map { it.packageName }
-        val toSuspend = launchable
-            .filterNot {
-                it == packageName ||
-                    isEssential(it) ||
-                    SensitiveApps.isSensitive(it)
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && now - lastAccessCheck < 1000L) return
+        lastAccessCheck = now
+        restoreTemporaryAccessIfRecovered(this)
+        val next = Permissions.appMonitoringState(this)
+        val temporary = ChildStore.tempAccess(this)
+        val changed = next != monitoringState || lastReportedTemporaryAccess != temporary
+        monitoringState = next
+        lastReportedTemporaryAccess = temporary
+        automaticBlocked = AppAccessPolicy.automaticBlocks(accessCandidates(), packageName, next)
+        if (DeviceLockdown.isDeviceOwner(this)) {
+            val tracked = ChildStore.selectiveSuspensions(this)
+            val journal = tracked + automaticBlocked
+            if (journal == tracked || ChildStore.saveSelectiveSuspensions(this, journal)) {
+                val release = AppAccessPolicy.releasable(journal, automaticBlocked, explicitAppRules)
+                if (explicitRulesPersisted && AppBlocker.clearBlocked(this, release.toList())) {
+                    if (release.isNotEmpty()) ChildStore.saveSelectiveSuspensions(this, journal - release)
+                }
+                if (force || automaticBlocked != lastAppliedAutomatic) {
+                    if (automaticBlocked.isNotEmpty()) AppBlocker.setBlocked(this, automaticBlocked.toList())
+                    lastAppliedAutomatic = automaticBlocked
+                }
             }
-            .toSet()
-
-        if (toSuspend.isNotEmpty()) {
-            AppBlocker.setBlocked(this, toSuspend.toList())
         }
-
-        if (firstEntry) {
-            val since = System.currentTimeMillis()
-            ChildStore.enterLockbox(this, toSuspend, since)
-            reportLockbox(active = true, since = since)
-            writeProtectionAlert(type = "protection_disabled")
-        } else if (toSuspend != ChildStore.lockboxSuspended(this)) {
-            // Keep the persisted set current so exit stays precise.
-            ChildStore.enterLockbox(this, toSuspend, ChildStore.lockboxSince(this))
+        if (changed) {
+            lastHeartbeat = 0L
+            TempAccessNotice.sync(this)
+            SetupNotice.sync(this)
+            heartbeat()
         }
-
-        // Only pull GuardNest to the front when the child is actually in a
-        // non-allowed app. In Temporary Access mode the child intentionally opens
-        // an allowed (e.g. banking) app, so we must NOT keep bouncing them back
-        // to GuardNest while they use it.
-        val fg = foregroundPackage()
-        val fgAllowed = fg == null ||
-            fg == packageName ||
-            isEssential(fg) ||
-            SensitiveApps.isSensitive(fg)
-        if (!fgAllowed) bringSelfToFront()
     }
 
-    /**
-     * Restores normal use once every protection is granted again. Un-suspends
-     * only what lockbox suspended, leaving any app the parent has separately
-     * blocked (via app rules) still suspended.
-     */
-    private fun releaseLockbox() {
-        val toRelease = ChildStore.lockboxSuspended(this) - currentBlocked
-        if (toRelease.isNotEmpty()) {
-            AppBlocker.clearBlocked(this, toRelease.toList())
-        }
-        ChildStore.exitLockbox(this)
-        lastForeground = null
-        LockOverlay.hide(this, force = true)
-        reportLockbox(active = false, since = 0L)
-        writeProtectionAlert(type = "protection_restored")
-    }
-
-    private fun isEssential(pkg: String): Boolean {
-        if (pkg == packageName) return true
-        // Note: the package installer is deliberately NOT essential, so opening
-        // an app's uninstall screen while a protection is off gets covered by
-        // the lock overlay (the child must ask the parent to remove apps).
-        return Pkgs.isEssentialSystem(pkg)
-    }
+    private fun accessCandidates(): Set<String> = installedAccessPackages +
+        ChildStore.selectiveSuspensions(this) + ChildStore.lockboxSuspended(this)
 
     /** Home screen — the pause/bedtime lock screen leaves this (and the Maryada
      *  app) accessible and only covers real apps the child opens. Transient
@@ -1026,18 +1015,12 @@ class EnforcementService : Service() {
     private var lastForeground: String? = null
     private var lastForegroundQuery = 0L
 
-    /**
-     * Fast loop that enforces the lockbox on devices that are NOT Device Owner
-     * (where app-suspension is unavailable). While a protection is off, it
-     * covers any non-allowed foreground app with the lock overlay, leaving the
-     * parent's banking allow-list usable. Needs usage access + overlay to stay
-     * granted; on Device Owner devices the app-suspension already handles this
-     * and the overlay simply never triggers because allowed apps stay open.
-     */
+    // Only parent rules and apps dependent on missing monitoring permissions are restricted.
     private val lockGuard = object : Runnable {
         override fun run() {
             var enforcing = false
             try {
+                syncAppAccess()
                 enforcing = guardForeground()
             } catch (t: Throwable) {
                 Diag.warn(this@EnforcementService, "lockGuard", t)
@@ -1079,60 +1062,40 @@ class EnforcementService : Service() {
             return true
         }
 
-        // Live check so enforcement reacts within a second, without waiting for
-        // the 30s state machine (which still does the parent reporting/alerts).
-        if (Permissions.allGrantedCached(this)) {
-            // A blocked app keeps its block screen for as long as it is open;
-            // the accessibility service raises it, this keeps it there.
-            val open = foregroundPackage()
-            if (open != null && open != packageName && BlockedApps.isBlocked(open)) {
-                LockOverlay.show(
-                    this,
-                    LockOverlay.APP_BLOCKED_TITLE,
-                    LockOverlay.APP_BLOCKED_MESSAGE,
-                    AlertLog.appLabel(this, open),
-                )
-                return true
-            }
-            // Protections are intact — drop our fallback overlay if we raised it.
-            if (LockOverlay.isShowing()) LockOverlay.hide(this, force = true)
-            return false
-        }
-
-        val fg = foregroundPackage() ?: return true
-        val allowed = fg == packageName ||
-            isEssential(fg) ||
-            SensitiveApps.isSensitive(fg)
-        if (allowed) {
-            LockOverlay.hide(this)
-        } else {
+        val open = foregroundPackage()
+        val restriction = open?.let { AppAccessPolicy.reason(it, packageName, BlockedApps.packages, monitoringState) }
+        if (open != null && restriction != null) {
             LockOverlay.show(
                 this,
-                "App locked",
-                "Turn your Maryada protections back on to use this app.",
+            restriction.title,
+            restriction.message,
+                AlertLog.appLabel(this, open),
             )
+            return true
         }
-        return true
+        if (LockOverlay.isShowing()) LockOverlay.hide(this, force = true)
+        return false
     }
 
-    /**
-     * The current foreground app package via UsageStats (works without the
-     * accessibility service). Remembers the last seen value so it stays correct
-     * while the child sits in one app with no new events. Null if usage access
-     * isn't granted.
-     */
+    // Use accessibility events or the last foreground usage event, when available.
     private fun foregroundPackage(): String? {
         // The accessibility service already tracks this from window events, so
         // prefer its answer and skip the UsageStats query entirely — that query
         // parses the usage DB on every call and was running twice a second.
         val fromEvents = ForegroundApp.packageName
-        if (fromEvents.isNotEmpty() &&
+        if (Permissions.hasAccessibility(this) && Permissions.accessibilityBound(this) && fromEvents.isNotEmpty() &&
             System.currentTimeMillis() - ForegroundApp.changedAt < FOREGROUND_FRESH_MS
         ) {
             lastForeground = fromEvents
             return fromEvents
         }
-        if (!Permissions.hasUsageAccess(this)) return null
+        // A connected event source still works when usage access alone is missing.
+        if (!Permissions.hasUsageAccess(this)) {
+            return fromEvents.takeIf {
+                it.isNotEmpty() && Permissions.hasAccessibility(this) &&
+                    Permissions.accessibilityBound(this)
+            }?.also { lastForeground = it }
+        }
         val usm = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
             ?: return lastForeground
         val now = System.currentTimeMillis()
@@ -1149,60 +1112,6 @@ class EnforcementService : Service() {
             }
         }
         return lastForeground
-    }
-
-    /** Reports the current banking-mode state onto the child doc for the parent. */
-    private fun reportLockbox(active: Boolean, since: Long) {
-        val familyId = ChildStore.familyId(this) ?: return
-        val childId = ChildStore.childId(this) ?: return
-        val data = hashMapOf<String, Any?>(
-            "lockboxActive" to active,
-            "lockboxSince" to if (active && since > 0) Date(since) else null,
-        )
-        FirebaseFirestore.getInstance()
-            .collection("families").document(familyId)
-            .collection("children").document(childId)
-            .set(data, SetOptions.merge())
-    }
-
-    /** Logs a tamper-evident alert the parent sees on their next check-in. */
-    private fun writeProtectionAlert(type: String) {
-        // Only a tamper event (a protection being turned off) is surfaced as an
-        // alert. Restoring protection is not alerted.
-        if (type != "protection_disabled") return
-        val familyId = ChildStore.familyId(this) ?: return
-        val childId = ChildStore.childId(this) ?: return
-        FirebaseFirestore.getInstance()
-            .collection("families").document(familyId)
-            .collection("alerts").add(
-                mapOf(
-                    "type" to "tamper",
-                    "detail" to "Protection was turned off",
-                    "childId" to childId,
-                    "protections" to offProtections(),
-                    "at" to FieldValue.serverTimestamp(),
-                )
-            )
-    }
-
-    /**
-     * Brings the permission screen to the front so the child is prompted to
-     * re-grant a protection they turned off (throttled).
-     */
-    private fun bringSelfToFront() {
-        val now = System.currentTimeMillis()
-        if (now - lastPermPrompt < PERM_PROMPT_MS) return
-        lastPermPrompt = now
-        try {
-            startActivity(
-                Intent(this, MainActivity::class.java).addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                )
-            )
-        } catch (e: Exception) {
-            Diag.warn(this, "bringSelfToFront", e)
-        }
     }
 
     private var lastCallReport = 0L
@@ -1558,6 +1467,9 @@ class EnforcementService : Service() {
         val childId = ChildStore.childId(this) ?: return
         val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
         val installed = AppBlocker.launchableApps(this)
+        Pkgs.updateBrowserInventory(AppBlocker.browserPackages(this))
+        installedAccessPackages = installed.mapTo(HashSet()) { it.packageName }
+        syncAppAccess(force = true)
         AppInstallWatch.sync(this, installed)
         val apps = installed.map {
             mapOf("packageName" to it.packageName, "appName" to it.label)
@@ -1590,24 +1502,24 @@ class EnforcementService : Service() {
      */
     private fun attachAppRulesListener() {
         val familyId = ChildStore.familyId(this) ?: return
+        val childId = ChildStore.childId(this) ?: return
         track(
             FirebaseFirestore.getInstance()
                 .collection("families").document(familyId)
                 .collection("appRules")
-                .addSnapshotListener { snaps, e ->
+                .addSnapshotListener(MetadataChanges.INCLUDE) { snaps, e ->
                     if (e != null) {
                         Diag.warn(this, "appRulesListener", e)
                         return@addSnapshotListener
                     }
                     if (snaps == null) return@addSnapshotListener
-                    familyBlocked = snaps.documents
-                        .filter { it.getBoolean("blocked") == true }
-                        .map { it.id }
-                        .toSet()
-                    familyBankingAllowed = snaps.documents
-                        .filter { it.getBoolean("bankingAllowed") == true }
-                        .map { it.id }
-                        .toSet()
+                    if (ChildStore.familyId(this) != familyId || ChildStore.childId(this) != childId) {
+                        return@addSnapshotListener
+                    }
+                    val (blocked, _) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    explicitAppRules = explicitAppRules.withFamilySnapshot(
+                        blocked, !snaps.metadata.isFromCache && !snaps.metadata.hasPendingWrites(),
+                    )
                     applyMergedAppRules()
                 }
         )
@@ -1626,49 +1538,65 @@ class EnforcementService : Service() {
                 .collection("families").document(familyId)
                 .collection("children").document(childId)
                 .collection("appRules")
-                .addSnapshotListener { snaps, e ->
+                .addSnapshotListener(MetadataChanges.INCLUDE) { snaps, e ->
                     if (e != null) {
                         Diag.warn(this, "childAppRulesListener", e)
                         return@addSnapshotListener
                     }
                     if (snaps == null) return@addSnapshotListener
-                    childBlocked = snaps.documents
-                        .filter { it.getBoolean("blocked") == true }
-                        .map { it.id }
-                        .toSet()
-                    childBankingAllowed = snaps.documents
-                        .filter { it.getBoolean("bankingAllowed") == true }
-                        .map { it.id }
-                        .toSet()
+                    if (ChildStore.familyId(this) != familyId || ChildStore.childId(this) != childId) {
+                        return@addSnapshotListener
+                    }
+                    val (blocked, allowed) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    explicitAppRules = explicitAppRules.withChildSnapshot(
+                        blocked, !snaps.metadata.isFromCache && !snaps.metadata.hasPendingWrites(),
+                        allowed,
+                    )
                     applyMergedAppRules()
                 }
         )
     }
 
-    /**
-     * Combines the family-wide and per-child rules (an app is blocked if EITHER
-     * blocks it) and applies them: blocked packages are suspended (Device
-     * Owner); removed ones are un-suspended. Also feeds the accessibility
-     * blocker and the banking-mode allow-list.
-     */
+    // Reject malformed rules instead of treating them as an empty block list.
+    private fun readExplicitRules(snaps: QuerySnapshot): Pair<Set<String>, Set<String>>? {
+        val blocked = HashSet<String>()
+        val allowed = HashSet<String>()
+        for (doc in snaps.documents) {
+            for ((field, into) in listOf("blocked" to blocked, "allowed" to allowed)) {
+                val value = doc.get(field)
+                if (value != null && value !is Boolean) {
+                    Diag.warn(this, "appRules", IllegalArgumentException("Invalid $field field: ${doc.id}"))
+                    return null
+                }
+                if (value == true) into.add(doc.id)
+            }
+        }
+        return blocked to allowed
+    }
+
+    // Journal exact explicit suspensions before touching Android so retries survive restarts.
     private fun applyMergedAppRules() {
-        val blocked = familyBlocked + childBlocked
-        val bankingAllowed = familyBankingAllowed + childBankingAllowed
-        // Publish the banking allow-list BEFORE the block list. Both are read by
-        // the accessibility service and the lockbox, and applying them in this
-        // order means a rule change can never leave a moment where an app is
-        // blocked but not yet known to be banking-allowed.
-        SensitiveApps.packages = SensitiveApps.DEFAULTS + bankingAllowed
-        // Feed the accessibility blocker (works without Device Owner).
+        if (!explicitAppRules.matches(ChildStore.familyId(this), ChildStore.childId(this))) return
+        val blocked = explicitAppRules.blocked
         BlockedApps.packages = blocked
-        val toUnblock = currentBlocked - blocked
-        if (toUnblock.isNotEmpty()) {
-            AppBlocker.clearBlocked(this, toUnblock.toList())
+        currentBlocked = currentBlocked + blocked
+        explicitAppRules = explicitAppRules.copy(suspensionCandidates = currentBlocked)
+        explicitRulesPersisted = ChildStore.saveExplicitAppRules(this, explicitAppRules)
+        val state = Permissions.appMonitoringState(this)
+        automaticBlocked = AppAccessPolicy.automaticBlocks(accessCandidates(), packageName, state)
+        val toUnblock = currentBlocked - blocked - automaticBlocked
+        if (explicitRulesPersisted) {
+            if (explicitAppRules.complete && AppBlocker.clearBlocked(this, toUnblock.toList())) {
+                currentBlocked = currentBlocked - toUnblock
+                if (toUnblock.isNotEmpty()) {
+                    explicitAppRules = explicitAppRules.copy(suspensionCandidates = currentBlocked)
+                    explicitRulesPersisted = ChildStore.saveExplicitAppRules(this, explicitAppRules)
+                }
+            }
+            if (blocked.isNotEmpty()) AppBlocker.setBlocked(this, blocked.toList())
         }
-        if (blocked.isNotEmpty()) {
-            AppBlocker.setBlocked(this, blocked.toList())
-        }
-        currentBlocked = blocked
+        syncAppAccess(force = true)
+        migrateLegacyLockbox()
     }
 
     /**
@@ -1769,9 +1697,8 @@ class EnforcementService : Service() {
                     ContentFilter.backendByCategory = byCategory
                     val allowed = HashSet<String>()
                     (snap?.get("allowedDomains") as? List<*>)?.forEach { item ->
-                        (item as? String)?.trim()?.lowercase()
-                            ?.removePrefix("www.")
-                            ?.takeIf { it.length >= 3 }?.let { allowed.add(it) }
+                        (item as? String)?.let { WebAddress.parse(it)?.host?.removePrefix("www.") }
+                            ?.let { allowed.add(it) }
                     }
                     ContentFilter.allowedDomains = allowed
                 }
@@ -1792,9 +1719,7 @@ class EnforcementService : Service() {
                         Diag.warn(this, "webPolicyListener", e)
                         return@addSnapshotListener
                     }
-                    // Safe browsing is permanent: nobody, not even the site
-                    // admin, can switch off the filter that makes this app
-                    // worth installing. Only the extras below are configurable.
+                    val enabled = snap?.getBoolean("safeBrowsingEnabled") != false
                     val allowIncognito = snap?.getBoolean("allowIncognito") == true
                     DeviceLockdown.setIncognitoAllowed(this, allowIncognito)
                     // The protective categories are as permanent as the filter
@@ -1802,12 +1727,15 @@ class EnforcementService : Service() {
                     val cats = WebFilter.PROTECTIVE_CATEGORIES
                     // One atomic swap, so a decision can never see the new
                     // categories alongside the old safe-browsing flag.
+                    val changed = WebFilter.enabled != enabled
+                    ChildStore.setSafeBrowsingEnabled(this, enabled)
                     WebFilter.updatePolicy(
-                        enabled = true,
-                        blockOtherBrowsers = snap?.getBoolean("blockOtherBrowsers") == true,
+                        enabled = enabled,
+                        blockOtherBrowsers = true,
                         categories = cats,
                         allowIncognito = allowIncognito,
                     )
+                    if (changed) { lastHeartbeat = 0L; heartbeat() }
                     if (cats.isNotEmpty()) {
                         Thread {
                             try {
@@ -1924,7 +1852,6 @@ class EnforcementService : Service() {
         private const val GEOCODE_RETRY_MS = 1_500L
         private const val WEBHISTORY_MS = 300_000L
         private const val CALLS_MS = 300_000L
-        private const val PERM_PROMPT_MS = 60_000L
         private const val SMS_MS = 300_000L
         private const val MESSAGES_MS = 120_000L
         private const val YOUTUBE_MS = 300_000L
@@ -1944,21 +1871,66 @@ class EnforcementService : Service() {
             }
         }
 
-        /**
-         * After Temporary Access, the child restores protection by turning the
-         * accessibility service back on. When they do, lift the call-log/SMS
-         * denials we applied for the banking session so monitoring fully resumes
-         * and the lockbox can release. Safe to call often — it no-ops unless a
-         * Temporary Access session is active and accessibility is back on.
-         */
-        fun restoreTempAccessIfRecovered(ctx: Context) {
+        fun restoreTemporaryAccessIfRecovered(ctx: Context) {
             if (!ChildStore.tempAccess(ctx)) return
-            if (Permissions.hasAccessibility(ctx)) {
-                DeviceLockdown.setSensitivePermissions(ctx, granted = true)
-                // Re-enable the notification-listener component so the child can
-                // allow Notification access again from the setup screen.
-                DeviceLockdown.setNotificationListenerEnabled(ctx, enabled = true)
-                ChildStore.setTempAccess(ctx, false)
+            if (!Permissions.hasAccessibility(ctx)) {
+                ChildStore.markTemporaryAccessPaused(ctx)
+                return
+            }
+            if (!ChildStore.temporaryAccessWasPaused(ctx) || !Permissions.accessibilityBound(ctx)) return
+            restoreLegacyTemporaryAccess(ctx)
+            if (ChildStore.finishTemporaryAccess(ctx)) {
+                TempAccessNotice.cancelLegacy(ctx)
+                Permissions.invalidateCache()
+            }
+        }
+
+        // Restore only legacy temporary-access changes; accessibility stays user-controlled.
+        fun restoreLegacyTemporaryAccess(ctx: Context): Boolean {
+            if (ChildStore.legacyTempAccessRestored(ctx)) return true
+            if (!TempAccessNotice.cancelLegacy(ctx)) return false
+            try {
+                if (ChildStore.tempAccess(ctx) || ChildStore.tempAccessNotice(ctx) ||
+                    ChildStore.legacyTemporaryRestorePending(ctx)
+                ) {
+                    if (!ChildStore.rememberLegacyTemporaryRestore(ctx)) return false
+                    val component = ComponentName(ctx, GuardNestNotificationListener::class.java)
+                    val pm = ctx.packageManager
+                    val enabledStates = setOf(
+                        PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    )
+                    if (pm.getComponentEnabledSetting(component) !in enabledStates) {
+                        pm.setComponentEnabledSetting(
+                            component, PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                            PackageManager.DONT_KILL_APP,
+                        )
+                        check(pm.getComponentEnabledSetting(component) in enabledStates) {
+                            "Notification listener restoration rejected"
+                        }
+                    }
+                    val dpm = DeviceLockdown.dpm(ctx)
+                    if (dpm.isDeviceOwnerApp(ctx.packageName)) {
+                        val admin = DeviceLockdown.admin(ctx)
+                        for (permission in listOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.READ_SMS)) {
+                            if (dpm.getPermissionGrantState(admin, ctx.packageName, permission) !=
+                                DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED
+                            ) continue
+                            check(dpm.setPermissionGrantState(
+                                admin, ctx.packageName, permission,
+                                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
+                            )) { "Legacy permission restoration rejected: $permission" }
+                            check(dpm.getPermissionGrantState(admin, ctx.packageName, permission) ==
+                                DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
+                            ) { "Legacy permission remains denied: $permission" }
+                        }
+                    }
+                }
+                Permissions.invalidateCache()
+                return ChildStore.markLegacyTempAccessRestored(ctx)
+            } catch (e: Exception) {
+                Diag.warn(ctx, "restoreLegacyTemporaryAccess", e)
+                return false
             }
         }
     }

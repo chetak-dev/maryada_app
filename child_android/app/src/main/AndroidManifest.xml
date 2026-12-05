@@ -129,14 +129,13 @@
             </intent-filter>
         </receiver>
 
-        <!-- Re-posts the Temporary Access notice the moment it is swiped away. -->
-        <receiver
-            android:name=".TempAccessNotice$DismissReceiver"
-            android:exported="false" />
-
-        <!-- Same, for the "setup isn't finished" notice. -->
+        <!-- Re-posts the setup reminder when dismissed. -->
         <receiver
             android:name=".SetupNotice$DismissReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".TempAccessNotice$DismissReceiver"
             android:exported="false" />
 
         <!-- Opt-in web filter. A local DNS-only VPN that blocks configured

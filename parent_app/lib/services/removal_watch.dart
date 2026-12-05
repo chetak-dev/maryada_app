@@ -1,18 +1,21 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../firebase_options.dart';
+import '../models/app_user.dart';
+import 'safe_browsing_watch.dart';
 
-/// Notifies the parent's phone when a child device reports that Maryada's
-/// device admin was switched off — the step that has to happen before the app
-/// can be uninstalled, and the last thing a device can tell us before it goes
-/// silent for good.
+/// Notifies site admins, and the parents of that child's family, when Maryada
+/// appears to have been uninstalled from a child device: its device admin was
+/// switched off (required before uninstalling) and the device then went quiet.
 ///
 /// This runs as a periodic background task rather than a push message: sending
 /// FCM needs a server (Cloud Functions), which the project's billing plan
@@ -23,9 +26,34 @@ class RemovalWatch {
 
   static const _task = 'maryada-removal-watch';
   static const _channelId = 'maryada_removal';
-  static const _seenKey = 'removalNotified';
+  static const _seenKey = 'removalNotifiedV2';
+  static final _prefs = SharedPreferencesAsync();
 
   static final _plugin = FlutterLocalNotificationsPlugin();
+  static DateTime? _lastForegroundCheck;
+
+  /// Also checks on start, on resume and every 5 minutes while the app is open.
+  static void watchForeground() {
+    WidgetsBinding.instance.addObserver(_ResumeCheck());
+    Timer.periodic(const Duration(minutes: 5), (_) {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+        unawaited(_checkFromForeground());
+      }
+    });
+    unawaited(_checkFromForeground());
+  }
+
+  static Future<void> _checkFromForeground() async {
+    final now = DateTime.now();
+    final last = _lastForegroundCheck;
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
+    _lastForegroundCheck = now;
+    try {
+      await check();
+    } catch (_) {
+      // The background task retries.
+    }
+  }
 
   /// Registers the periodic check. Safe to call on every launch.
   static Future<void> start() async {
@@ -48,57 +76,51 @@ class RemovalWatch {
     await _plugin.initialize(
       settings: const InitializationSettings(android: android),
     );
-    await _plugin
-        .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin>()
-        ?.requestNotificationsPermission();
   }
 
-  /// Checks every child of the signed-in parent's family and notifies once per
-  /// device that has lost its admin. Returns true when the check completed.
+  /// Site admins see every family; other admins only their own family's
+  /// profiles within their group. Returns true when the check ran.
   static Future<bool> check() async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null) return true;
     final db = FirebaseFirestore.instance;
 
-    final me = await db.collection('users').doc(uid).get();
-    final familyId = (me.data()?['familyId'] ?? '').toString();
-    if (familyId.isEmpty) return true;
-    final tagId = (me.data()?['tagId'] ?? '').toString();
+    final me = (await db.collection('users').doc(uid).get()).data();
+    if (me == null) return true;
+    final user = AppUser.fromMap(uid, me);
+    if (!user.hasAccess || user.suspended) return true;
 
-    // Scoped: don't alert a parent about a profile their grant excluded.
-    final base = db.collection('families').doc(familyId).collection('children');
-    final kids = await (tagId.isEmpty
+    final kids = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+    if (user.isSiteAdmin) {
+      kids.addAll((await db.collectionGroup('children').get()).docs);
+    } else {
+      final families = await db
+          .collection('families')
+          .where('parentUids', arrayContains: uid)
+          .get();
+      for (final family in families.docs) {
+        // Scoped: don't alert a parent about a profile their grant excluded.
+        final base = family.reference.collection('children');
+        final scoped = user.tagId.isEmpty
             ? base
-            : base.where('tagIds', arrayContains: tagId))
-        .get();
-
-    final prefs = await SharedPreferences.getInstance();
-    final notified = prefs.getStringList(_seenKey)?.toSet() ?? <String>{};
-    final removed = <String, ({String name, DateTime? at})>{};
-    for (final kid in kids.docs) {
-      final data = kid.data();
-      if (data['paired'] != true) continue;
-      if (data['adminActive'] != false) {
-        // Protection restored — allow a future removal to notify again.
-        notified.remove(kid.id);
-        continue;
+            : base.where('tagIds', arrayContains: user.tagId);
+        kids.addAll((await scoped.get()).docs);
       }
-      if (notified.contains(kid.id)) continue;
-      removed[kid.id] = (
-        name: (data['name'] ?? 'A child').toString(),
-        at: (data['adminChangedAt'] as Timestamp?)?.toDate(),
-      );
     }
 
-    if (removed.isNotEmpty) {
+    final notified = (await _prefs.getStringList(_seenKey))?.toSet() ?? <String>{};
+    final result = removalAlerts(
+      [for (final kid in kids) (path: kid.reference.path, data: kid.data())],
+      notified,
+      now: DateTime.now(),
+    );
+    if (result.alerts.isNotEmpty) {
       await _ensurePlugin();
-      for (final entry in removed.entries) {
-        await _notify(entry.key, entry.value.name, entry.value.at);
-        notified.add(entry.key);
+      for (final alert in result.alerts) {
+        await _notify(alert);
       }
     }
-    await prefs.setStringList(_seenKey, notified.toList());
+    await _prefs.setStringList(_seenKey, result.notified.toList());
     return true;
   }
 
@@ -115,31 +137,113 @@ class RemovalWatch {
     return '${local.day} ${months[local.month - 1]} ${local.year}, $h:$m $ampm';
   }
 
-  static Future<void> _notify(
-      String childId, String name, DateTime? at) async {
+  static Future<void> _notify(RemovalAlert alert) async {
     const details = NotificationDetails(
       android: AndroidNotificationDetails(
         _channelId,
         'Protection removed',
         channelDescription:
-            'Warns you when Maryada is switched off on a child device.',
+            'Warns you when Maryada is uninstalled from a child device.',
         importance: Importance.max,
         priority: Priority.high,
         category: AndroidNotificationCategory.alarm,
         styleInformation: BigTextStyleInformation(''),
       ),
     );
-    final when = _when(at);
-    final body = when.isEmpty
-        ? '$name’s device switched Maryada off — the app can now be removed.'
-        : '$name’s device switched Maryada off on $when — the app can now be '
-            'removed.';
+    final when = _when(alert.at);
+    final device = alert.device.isEmpty
+        ? '${alert.name}’s device'
+        : '${alert.name}’s ${alert.device}';
+    final body = 'Maryada appears to have been uninstalled from $device. '
+        '${when.isEmpty ? 'Its protection was switched off' : 'Its protection was switched off on $when'} '
+        'and the phone has stopped reporting. Check the phone now.';
     await _plugin.show(
-      id: childId.hashCode & 0x7fffffff,
-      title: 'Maryada was turned off',
+      id: alert.key.hashCode & 0x7fffffff,
+      title: '⚠ Maryada uninstalled',
       body: body,
       notificationDetails: details,
     );
+  }
+}
+
+typedef RemovalAlert = ({String key, String name, String device, DateTime? at});
+
+/// Older removals are only marked seen, so an update can't replay them.
+const removalAlertWindow = Duration(days: 3);
+
+/// Child builds from here report every 5 minutes once removable.
+const fastRemovalHeartbeatBuild = 63;
+
+/// Devices that appear uninstalled and haven't been notified, plus the updated
+/// notified set. An uninstalled app can't report itself, so "uninstalled" is
+/// its admin switched off followed by silence. Keys are per device.
+({List<RemovalAlert> alerts, Set<String> notified}) removalAlerts(
+  Iterable<({String path, Map<String, dynamic> data})> kids,
+  Set<String> notified, {
+  required DateTime now,
+}) {
+  final seen = {...notified};
+  final alerts = <RemovalAlert>[];
+  for (final kid in kids) {
+    final data = kid.data;
+    if (data['paired'] != true) continue;
+    final name = (data['name'] ?? 'A child').toString();
+    final states = <String, ({bool active, DateTime? at, DateTime? seenAt, int build, String device})>{};
+    final devices = data['devices'];
+    if (devices is Map) {
+      for (final entry in devices.entries) {
+        final d = entry.value;
+        if (d is! Map || d['adminActive'] is! bool) continue;
+        states['${kid.path}#${entry.key}'] = (
+          active: d['adminActive'] as bool,
+          at: (d['adminChangedAt'] as Timestamp?)?.toDate(),
+          seenAt: (d['lastSeenAt'] as Timestamp?)?.toDate(),
+          build: (d['appVersionCode'] as num?)?.toInt() ?? 0,
+          device: (d['displayName'] ?? d['deviceModel'] ?? '').toString(),
+        );
+      }
+    }
+    if (states.isEmpty && data['adminActive'] is bool) {
+      states[kid.path] = (
+        active: data['adminActive'] as bool,
+        at: (data['adminChangedAt'] as Timestamp?)?.toDate(),
+        seenAt: (data['lastSeenAt'] as Timestamp?)?.toDate(),
+        build: (data['appVersionCode'] as num?)?.toInt() ?? 0,
+        device: '',
+      );
+    }
+    for (final entry in states.entries) {
+      final key = entry.key;
+      final state = entry.value;
+      if (state.active) {
+        seen.remove(key);
+        continue;
+      }
+      if (seen.contains(key)) continue;
+      final at = state.at;
+      if (at != null && now.difference(at) > removalAlertWindow) {
+        seen.add(key);
+        continue;
+      }
+      final quiet = state.build >= fastRemovalHeartbeatBuild
+          ? const Duration(minutes: 20)
+          : const Duration(hours: 1);
+      final last = [state.seenAt, at].whereType<DateTime>().fold<DateTime?>(
+          null, (a, b) => a == null || b.isAfter(a) ? b : a);
+      if (last != null && now.difference(last) < quiet) continue;
+      seen.add(key);
+      alerts.add((key: key, name: name, device: state.device, at: at));
+    }
+  }
+  return (alerts: alerts, notified: seen);
+}
+
+class _ResumeCheck with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(RemovalWatch._checkFromForeground());
+    }
   }
 }
 
@@ -153,6 +257,11 @@ void _callback() {
         await Firebase.initializeApp(
           options: DefaultFirebaseOptions.currentPlatform,
         );
+      }
+      try {
+        await SafeBrowsingWatch.checkInBackground();
+      } catch (_) {
+        // One failed check must not suppress the existing removal alerts.
       }
       return await RemovalWatch.check();
     } catch (_) {

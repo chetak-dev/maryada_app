@@ -131,11 +131,20 @@ class GuardNestNotificationListener : NotificationListenerService() {
 
     /** Reads title + channel from the session, logging a new video on change. */
     private fun readMetadata(metadata: MediaMetadata?) {
-        val md = metadata ?: return
+        val md = metadata ?: run {
+            title = null
+            YoutubeWatch.updateMediaTitle(null)
+            return
+        }
         val t = (md.getString(MediaMetadata.METADATA_KEY_TITLE)
             ?: md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE))
             ?.trim().orEmpty()
-        if (t.length < 2) return
+        if (t.length < 2) {
+            title = null
+            YoutubeWatch.updateMediaTitle(null)
+            return
+        }
+        YoutubeWatch.updateMediaTitle(t)
         val ch = (md.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
@@ -155,14 +164,16 @@ class GuardNestNotificationListener : NotificationListenerService() {
             if (ch.isNotEmpty() && ch != channel) channel = ch
             if (dur > 0L && dur != durationMs) durationMs = dur
         }
-        YoutubeWatch.mediaTickAt = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        YoutubeWatch.mediaTickAt = now
+        YoutubeWatch.mediaPlayingAt =
+            if (ytController?.playbackState?.state == PlaybackState.STATE_PLAYING) now else 0L
     }
 
     /** Adds elapsed time to the current video while it is actually playing. */
     private fun tick() {
         val c = ytController ?: return // not bound — let accessibility cover it
-        // Signal that the MediaSession source is covering YouTube (even while
-        // paused), so the accessibility source keeps deferring to us.
+        // A bound session is not playback ownership until a playing tick arrives.
         YoutubeWatch.mediaTickAt = System.currentTimeMillis()
         accumulate(c.playbackState, System.currentTimeMillis())
     }
@@ -175,6 +186,7 @@ class GuardNestNotificationListener : NotificationListenerService() {
     private fun accumulate(state: PlaybackState?, now: Long) {
         val t = title ?: return
         if (state?.state != PlaybackState.STATE_PLAYING) {
+            YoutubeWatch.mediaPlayingAt = 0L
             // Not playing: reset the baselines so the paused span is never
             // credited once playback resumes.
             lastTickAt = now
@@ -232,6 +244,8 @@ class GuardNestNotificationListener : NotificationListenerService() {
         lastTickAt = 0L
         lastPosition = -1L
         YoutubeWatch.sessionBound = false
+        YoutubeWatch.updateMediaTitle(null)
+        YoutubeWatch.mediaTickAt = 0L
     }
 
     // ---- WhatsApp calls ---------------------------------------------------

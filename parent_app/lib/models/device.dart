@@ -18,6 +18,9 @@ class Device {
   final bool online;
   final DateTime? lastSeenAt;
   final bool permissionsOk;
+
+  /// Null on devices that do not report the policy yet.
+  final bool? safeBrowsingEnabled;
   final int appVersionCode;
   final String? appVersionName;
 
@@ -49,6 +52,13 @@ class Device {
   /// it from build 58). Empty when unreported; see [missingFilterLists].
   final Map<String, int> filterLists;
   final DateTime? filterListsAt;
+  final bool temporaryAccessActive;
+  final DateTime? temporaryAccessSince;
+  final bool? selectiveLockEnforcementAvailable;
+  final int updateAvailableVersionCode;
+  final String updateAvailableLabel;
+  final String updateState;
+  final DateTime? updatePendingSince;
 
   const Device({
     required this.id,
@@ -58,6 +68,7 @@ class Device {
     this.online = false,
     this.lastSeenAt,
     this.permissionsOk = false,
+    this.safeBrowsingEnabled,
     this.appVersionCode = 0,
     this.appVersionName,
     this.appVersionLabel = '',
@@ -69,6 +80,13 @@ class Device {
     this.lastErrorAt,
     this.filterLists = const {},
     this.filterListsAt,
+    this.temporaryAccessActive = false,
+    this.temporaryAccessSince,
+    this.selectiveLockEnforcementAvailable,
+    this.updateAvailableVersionCode = 0,
+    this.updateAvailableLabel = '',
+    this.updateState = '',
+    this.updatePendingSince,
   });
 
   /// The always-on categories whose domain list this device has NOT loaded.
@@ -85,6 +103,8 @@ class Device {
 
   /// True unless this device says otherwise.
   bool supports(String feature) => capabilities[feature] ?? true;
+
+  bool get updatePending => updateAvailableVersionCode > appVersionCode;
 
   /// What the parent sees first: their own name for it, else the model.
   String get label => displayName.isNotEmpty ? displayName : deviceModel;
@@ -144,6 +164,8 @@ class Device {
   /// missing" alone left them opening every screen to find out which.
   List<String> get missingProtectionLabels => [
         for (final key in offProtections) _protectionLabels[key] ?? key,
+        if (safeBrowsingEnabled == false && protections['safeBrowsing'] != false)
+          _protectionLabels['safeBrowsing']!,
       ];
 
   static const _protectionLabels = <String, String>{
@@ -158,13 +180,16 @@ class Device {
     'overlay': 'Display over other apps',
     'service': 'Background service',
     'startup': 'Start with Windows',
+    'safeBrowsing': 'Safe Browsing',
   };
 
-  /// Every required permission granted. The protections map is authoritative
-  /// when present; `permissionsOk` is stamped true at pairing.
-  bool get allProtectionsOk => protections.isEmpty
-      ? permissionsOk
-      : protections.values.every((granted) => granted);
+  /// Parent status only; policy does not change runtime permissions.
+  bool get allProtectionsOk =>
+      !temporaryAccessActive &&
+      safeBrowsingEnabled != false &&
+      (protections.isEmpty
+          ? permissionsOk
+          : protections.values.every((granted) => granted));
 
   /// The platform's own mark, so a phone, iPad and laptop are told apart at a
   /// glance rather than by reading the model name.
@@ -185,6 +210,7 @@ class Device {
 
   Color get statusColor {
     if (removalUnlocked) return AppColors.danger;
+    if (safeBrowsingEnabled == false || protections['safeBrowsing'] == false) return AppColors.danger;
     if (!allProtectionsOk) return AppColors.warning;
     if (isSilent) return AppColors.warning;
     return AppColors.success;
@@ -199,6 +225,8 @@ class Device {
   String get statusLabel {
     if (likelyRemoved) return 'App removed${_removedOn()}';
     if (removalUnlocked) return 'Protection turned off${_removedOn()}';
+    if (safeBrowsingEnabled == false || protections['safeBrowsing'] == false) return 'Safe Browsing off';
+    if (temporaryAccessActive) return 'Monitoring paused';
     if (!allProtectionsOk) return 'Permission missing';
     if (isSilent) return 'Not reporting';
     return 'Protected';
@@ -265,6 +293,9 @@ class Device {
       online: m['online'] == true,
       lastSeenAt: _latest(own, profileSeenAt),
       permissionsOk: m['permissionsOk'] == true,
+      safeBrowsingEnabled: m['safeBrowsingEnabled'] is bool
+          ? m['safeBrowsingEnabled'] as bool
+          : null,
       appVersionCode: (m['appVersionCode'] as num?)?.toInt() ?? 0,
       appVersionName: m['appVersionName'] as String?,
       appVersionLabel: (m['appVersionLabel'] ?? '').toString(),
@@ -288,6 +319,16 @@ class Device {
             e.key.toString(): (e.value as num?)?.toInt() ?? 0,
       },
       filterListsAt: (m['filterListsAt'] as Timestamp?)?.toDate(),
+        temporaryAccessActive: m['temporaryAccessActive'] == true,
+        temporaryAccessSince: (m['temporaryAccessSince'] as Timestamp?)?.toDate(),
+        selectiveLockEnforcementAvailable: m['selectiveLockEnforcementAvailable'] is bool
+          ? m['selectiveLockEnforcementAvailable'] as bool : null,
+          updateAvailableVersionCode: (m['updateAvailableVersionCode'] as num?)?.toInt() ?? 0,
+          updateAvailableLabel: (m['updateAvailableLabel'] ?? '').toString(),
+          updateState: (m['updateState'] ?? '').toString(),
+          updatePendingSince: m['updatePendingSince'] is num
+            ? DateTime.fromMillisecondsSinceEpoch((m['updatePendingSince'] as num).toInt())
+            : (m['updatePendingSince'] as Timestamp?)?.toDate(),
     );
   }
 

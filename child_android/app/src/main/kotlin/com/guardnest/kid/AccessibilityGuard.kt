@@ -5,28 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.Settings
 
-/**
- * Keeps the accessibility service alive on ROMs that kill it.
- *
- * Vivo, Oppo, Xiaomi and Huawei power managers stop background services and, on
- * some builds, drop the accessibility binding without clearing its switch. There
- * is no Android API to force a service to stay bound, so this closes the gap
- * from three directions:
- *
- *  1. [pinAgainstForceStop] — Device Owner marks the app as one the user (and
- *     the OEM's own task manager, which goes through the same path) may not
- *     force-stop or clear data on.
- *  2. [recover] — if the app holds `WRITE_SECURE_SETTINGS`, it re-enables its
- *     own service exactly as toggling it by hand would. This is the only real
- *     self-heal, and it needs one adb command at provisioning:
- *     `adb shell pm grant com.guardnest.kid android.permission.WRITE_SECURE_SETTINGS`
- *     (the permission is `development`-level, so adb can grant it). Run it in
- *     the same session as `dpm set-device-owner`.
- *  3. Failing both, [EnforcementService] escalates: after
- *     [Permissions.STALL_GRACE_MS] the device is treated as unprotected and the
- *     lockbox forces the child to fix it. A transient kill is ridden out; a
- *     genuinely dead service is never left running blind.
- */
+// Repairs an already-granted service; setup warnings cover missing permissions.
 object AccessibilityGuard {
 
     private fun component(ctx: Context): String =
@@ -37,15 +16,10 @@ object AccessibilityGuard {
         ctx.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
             PackageManager.PERMISSION_GRANTED
 
-    /**
-     * Puts the accessibility service back. Returns false when it could not be
-     * done, which is the caller's cue to escalate.
-     *
-     * Temporary Access turns the service off deliberately, so it is never
-     * fought here.
-     */
+    // Never enable accessibility unless its grant and secure-settings permission exist.
     fun recover(ctx: Context): Boolean {
         if (ChildStore.tempAccess(ctx)) return false
+        if (!Permissions.hasAccessibility(ctx)) return false
         if (!canSelfHeal(ctx)) return false
         val cn = component(ctx)
         return try {

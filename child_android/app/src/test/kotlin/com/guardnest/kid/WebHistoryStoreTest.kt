@@ -14,6 +14,16 @@ class WebHistoryStoreTest {
     fun tearDown() = WebHistoryStore.resetForTest()
 
     @Test
+    fun `emails and non-web schemes do not create website history`() {
+        for (value in listOf("abcdef@gmail.com", "mailto:abcdef@gmail.com", "file:///notes.example", "some random words")) {
+            WebHistoryStore.recordVisitAt(value, 1000L)
+        }
+        assertEquals(0, WebHistoryStore.snapshotAt(2000L).visited.size)
+        assertEquals(null, WebHistoryStore.parseSearch("https://notask.com/?q=example"))
+        assertEquals(null, WebHistoryStore.parseSearch("https://notbaidu.com/?wd=example"))
+    }
+
+    @Test
     fun `opening a site briefly still records the navigation and time`() {
         WebHistoryStore.recordVisitAt("https://example.com/page", 1_000L)
         WebHistoryStore.recordVisitAt("https://example.com/page", 9_000L)

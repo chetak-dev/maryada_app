@@ -21,16 +21,13 @@ extension on _CallFilter {
         _CallFilter.all => true,
         _CallFilter.incoming => c.kind == CallKind.incoming,
         _CallFilter.outgoing => c.kind == CallKind.outgoing,
-        // Rejected and blocked are calls the child didn't take either, so they
-        // belong with missed rather than in a filter of their own.
+        // Rejected and blocked calls belong with missed calls.
         _CallFilter.missed => c.kind == CallKind.missed ||
             c.kind == CallKind.rejected ||
             c.kind == CallKind.blocked,
       };
 }
 
-/// A child's call log, grouped by day and led by totals — a parent reads "how
-/// much, and anything odd?" before any individual call.
 class CallHistoryScreen extends StatefulWidget {
   const CallHistoryScreen({
     super.key,
@@ -81,7 +78,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text('Calls · ${widget.childName}')),
+      appBar: AppBar(title: Text('Calls \u00b7 ${widget.childName}')),
       body: !_live
           ? const EmptyState(
               icon: Icons.call_rounded,
@@ -99,7 +96,7 @@ class _CallHistoryScreenState extends State<CallHistoryScreen> {
                 if (snap.hasError) {
                   return const EmptyState(
                     icon: Icons.cloud_off_rounded,
-                    title: 'Couldn’t load call history',
+                    title: 'Couldn\u2019t load call history',
                     message: 'Check your connection and try again.',
                   );
                 }
@@ -174,8 +171,7 @@ class _FilterBar extends StatelessWidget {
   }
 }
 
-/// The log itself: one flat list with a day separator wherever the date
-/// changes, rather than a card per call.
+/// A flat list with a separator for each date.
 class _CallList extends StatelessWidget {
   const _CallList({required this.calls});
   final List<CallRecord> calls;
@@ -203,7 +199,7 @@ class _CallList extends StatelessWidget {
           ),
         ));
       }
-      rows.add(_CallTile(call: c));
+      rows.add(CallHistoryRow(call: c));
     }
     return ListView(
       padding: const EdgeInsets.only(bottom: AppSpacing.xxl),
@@ -212,13 +208,9 @@ class _CallList extends StatelessWidget {
   }
 }
 
-class _CallTile extends StatelessWidget {
-  const _CallTile({required this.call});
+class CallHistoryRow extends StatelessWidget {
+  const CallHistoryRow({super.key, required this.call});
   final CallRecord call;
-
-  /// True when nothing but a number was captured — an unsaved contact, which
-  /// is the case a parent most wants to notice.
-  bool get _unknown => (call.name ?? '').trim().isEmpty;
 
   static String _time(DateTime? t) {
     if (t == null) return '';
@@ -258,15 +250,13 @@ class _CallTile extends StatelessWidget {
     final v = _visual;
     final dur = _duration(call.duration);
     final subtitle =
-        [call.kind.label, if (dur.isNotEmpty) dur].join(' · ');
+        [call.kind.label, if (dur.isNotEmpty) dur].join(' \u00b7 ');
     final avatarColor = AppColors.avatarFor(call.display);
     return Padding(
       padding: const EdgeInsets.symmetric(
           horizontal: AppSpacing.md, vertical: AppSpacing.sm),
       child: Row(
         children: [
-          // Avatar carries the contact, the badge carries the call type — one
-          // circle tinted by call kind made every row look like an alert.
           Stack(
             clipBehavior: Clip.none,
             children: [
@@ -302,35 +292,7 @@ class _CallTile extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(call.display,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontWeight: FontWeight.w600, fontSize: 15)),
-                    ),
-                    if (_unknown) ...[
-                      const SizedBox(width: 6),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 6, vertical: 1),
-                        decoration: BoxDecoration(
-                          color: AppColors.warning.withValues(alpha: 0.15),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: const Text(
-                          'Not in contacts',
-                          style: TextStyle(
-                              color: AppColors.warning,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+                CallRowIdentity(name: call.name, number: call.number),
                 const SizedBox(height: 2),
                 Text(subtitle,
                     style: TextStyle(color: v.color, fontSize: 12)),
@@ -343,6 +305,88 @@ class _CallTile extends StatelessWidget {
                   color: AppColors.textMuted, fontSize: 12)),
         ],
       ),
+    );
+  }
+}
+
+class CallRowIdentity extends StatelessWidget {
+  const CallRowIdentity({super.key, this.name, required this.number});
+
+  final String? name;
+  final String number;
+
+  @override
+  Widget build(BuildContext context) {
+    final contactName = (name ?? '').trim();
+    final reportedNumber = number.trim();
+    final hasName = contactName.isNotEmpty;
+    final hasNumber = reportedNumber.isNotEmpty &&
+        !const {
+          'unknown',
+          'private',
+          'restricted',
+          'unavailable',
+          '-1',
+          '-2',
+          '-3',
+        }.contains(reportedNumber.toLowerCase());
+    final title = hasName
+        ? contactName
+        : reportedNumber.isNotEmpty
+            ? reportedNumber
+            : 'Unknown caller';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 2,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textDirection: !hasName && hasNumber ? TextDirection.ltr : null,
+              style: TextStyle(
+                color: AppColors.textPrimaryOf(context),
+                fontWeight: FontWeight.w600,
+                fontSize: 15,
+              ),
+            ),
+            if (!hasName)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                decoration: BoxDecoration(
+                  color: AppColors.warning.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Text(
+                  'Not in contacts',
+                  style: TextStyle(
+                    color: AppColors.warning,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        if (hasName && hasNumber) ...[
+          const SizedBox(height: 2),
+          Text(
+            reportedNumber,
+            textDirection: TextDirection.ltr,
+            style: TextStyle(
+              color: AppColors.textSecondaryOf(context),
+              fontSize: 13,
+              height: 1.3,
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

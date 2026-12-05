@@ -2,19 +2,53 @@ import 'package:flutter/material.dart';
 
 import '../../data/site_policy_repository.dart';
 import '../../theme/tokens.dart';
+import '../../widgets/feedback.dart';
 
 /// Site-admin editor for the global browser / safe-browsing policy. These apply
 /// to every child device and cannot be changed by org admins. The protective
 /// content categories are always on and deliberately not listed here.
-class WebPolicyScreen extends StatelessWidget {
+class WebPolicyScreen extends StatefulWidget {
   const WebPolicyScreen({super.key});
+
+  @override
+  State<WebPolicyScreen> createState() => _WebPolicyScreenState();
+}
+
+class _WebPolicyScreenState extends State<WebPolicyScreen> {
+  late final _policy = SitePolicyRepository.instance.watchPolicy();
+  bool _saving = false;
+
+  Future<void> _setEnabled(bool enabled) async {
+    if (_saving) return;
+    if (!enabled) {
+      final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+        title: const Text('Turn off Safe Browsing?'),
+        content: const Text('Automatic website protection will be disabled on updated Android devices. '
+            'Parents will see a red protection warning. Explicit website blocks, Chrome-only access '
+            'and pause/bedtime remain active.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Turn off')),
+        ],
+      ));
+      if (confirmed != true || !mounted) return;
+    }
+    setState(() => _saving = true);
+    try {
+      await SitePolicyRepository.instance.setPolicy(safeBrowsingEnabled: enabled);
+    } catch (e) {
+      if (mounted) context.showError('Could not change Safe Browsing', e);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Browser & safe browsing')),
       body: StreamBuilder<WebPolicy>(
-        stream: SitePolicyRepository.instance.watchPolicy(),
+        stream: _policy,
         builder: (context, snap) {
           final p = snap.data ?? const WebPolicy();
           return ListView(
@@ -24,50 +58,30 @@ class WebPolicyScreen extends StatelessWidget {
               Card(
                 child: Column(
                   children: [
-                    // Not a switch: the filter is the reason the app exists, so
-                    // there is deliberately no way to turn it off — not even
-                    // here.
-                    ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: AppSpacing.md, vertical: AppSpacing.xs),
-                      leading: _icon(Icons.shield_rounded, AppColors.success),
-                      title: const Text('Safe browsing',
-                          style: TextStyle(fontWeight: FontWeight.w700)),
-                      subtitle: const Text(
-                          'Always on for every device. Unsafe sites are blocked '
-                          'and cannot be unblocked by anyone.'),
-                      trailing: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: AppColors.success.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(AppRadius.pill),
-                        ),
-                        child: const Text(
-                          'ALWAYS ON',
-                          style: TextStyle(
-                            color: AppColors.success,
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.4,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const Divider(height: 1, indent: 56),
                     SwitchListTile(
                       contentPadding: const EdgeInsets.symmetric(
                           horizontal: AppSpacing.md, vertical: AppSpacing.xs),
-                      secondary: _icon(Icons.public_off_rounded,
-                          AppColors.primary),
-                      title: const Text('Block other browsers',
+                      secondary: _icon(Icons.shield_rounded, p.safeBrowsingEnabled ? AppColors.success : AppColors.danger),
+                      title: const Text('Safe browsing',
                           style: TextStyle(fontWeight: FontWeight.w700)),
                       subtitle: const Text(
-                          'Only Chrome is allowed; other browsers (and their '
-                          'private modes) are blocked.'),
-                      value: p.blockOtherBrowsers,
-                      onChanged: (v) => SitePolicyRepository.instance
-                          .setPolicy(blockOtherBrowsers: v),
+                          'Controls automatic website protection. Only site admins can change this; '
+                          'parents are warned when it is off.'),
+                      value: p.safeBrowsingEnabled,
+                      onChanged: _saving || !snap.hasData || snap.hasError ? null : _setEnabled,
+                    ),
+                    const Divider(height: 1, indent: 56),
+                    ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: AppSpacing.md, vertical: AppSpacing.xs),
+                      leading: _icon(Icons.public_off_rounded,
+                          AppColors.primary),
+                      title: const Text('Chrome only on Android',
+                          style: TextStyle(fontWeight: FontWeight.w700)),
+                      subtitle: const Text(
+                        'Other browser apps stay blocked, including during '
+                        'Temporary Access. This does not restrict banking or other non-browser apps.'),
+                      trailing: const Icon(Icons.lock_rounded, color: AppColors.primary),
                     ),
                     const Divider(height: 1, indent: 56),
                     SwitchListTile(
@@ -92,10 +106,9 @@ class WebPolicyScreen extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: AppSpacing.xs),
                 child: Text(
-                  'These apply to every child device. Unsafe content categories '
-                  '(adult, gambling, drugs, weapons, violence) are always '
-                  'blocked and are not configurable — the words they block on '
-                  'are listed under Content keywords.',
+                  'New controls require child v1.0.1(1) or later. Older Android builds keep their '
+                  'previous behavior. Turning off Safe Browsing does not remove app blocks or pause/bedtime. '
+                  'Trusted sites override website filtering; choose exceptions carefully.',
                   style: TextStyle(
                       color: AppColors.textSecondaryOf(context),
                       fontSize: 13),

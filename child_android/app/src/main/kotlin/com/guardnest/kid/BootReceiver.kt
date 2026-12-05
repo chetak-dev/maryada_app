@@ -13,6 +13,7 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 EnforcementService.start(context)
+                UpdateReminder.sync(context.applicationContext)
                 // Survives a reboot even while the device is still unpaired,
                 // which is exactly when setup is unfinished.
                 SetupNotice.sync(context.applicationContext)

@@ -6,6 +6,7 @@ import '../../data/app_update_repository.dart';
 import '../../data/db.dart';
 import '../../data/family_repository.dart';
 import '../../data/rules_repository.dart';
+import '../../data/site_policy_repository.dart';
 import '../../data/user_repository.dart';
 import '../../config.dart';
 import '../../models/app_user.dart';
@@ -366,26 +367,80 @@ class _ScreenTimeControlTile extends StatelessWidget {
   }
 }
 
-/// The Web-filter control tile. Safe browsing can't be switched off by anyone,
-/// so the badge is a statement of fact rather than a live flag.
-class _WebFilterControlTile extends StatelessWidget {
-  const _WebFilterControlTile({required this.familyId});
+/// Shows the global Safe Browsing policy without restarting it on rebuilds.
+class _WebFilterControlTile extends StatefulWidget {
+  const _WebFilterControlTile({required this.familyId, required this.isDemo});
   final String? familyId;
+  final bool isDemo;
+
+  @override
+  State<_WebFilterControlTile> createState() => _WebFilterControlTileState();
+}
+
+class _WebFilterControlTileState extends State<_WebFilterControlTile> {
+  Stream<WebPolicy>? _policy;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncPolicy();
+  }
+
+  @override
+  void didUpdateWidget(covariant _WebFilterControlTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncPolicy();
+  }
+
+  void _syncPolicy() {
+    if (Db.ready && !widget.isDemo) {
+      _policy ??= SitePolicyRepository.instance.watchPolicy();
+    } else {
+      _policy = null;
+    }
+  }
 
   void _open(BuildContext context) => Navigator.of(context).push(
-    MaterialPageRoute(builder: (_) => WebFilterScreen(familyId: familyId)),
+    MaterialPageRoute(builder: (_) => WebFilterScreen(familyId: widget.familyId)),
   );
 
   @override
   Widget build(BuildContext context) {
-    return _ControlTile(
-      icon: Icons.public_rounded,
-      color: AppColors.success,
-      title: 'Web filter',
-      subtitle: 'Safe browsing',
-      badge: 'ON',
-      badgeColor: AppColors.success,
-      onTap: () => _open(context),
+    return StreamBuilder<WebPolicy>(
+      stream: _policy,
+      builder: (context, snap) {
+        final enabled = _policy == null ||
+                snap.hasError ||
+                snap.connectionState == ConnectionState.waiting
+            ? null
+            : snap.data?.safeBrowsingEnabled;
+        final color = switch (enabled) {
+          true => AppColors.success,
+          false => AppColors.danger,
+          null => AppColors.textSecondaryOf(context),
+        };
+        final subtitle = switch (enabled) {
+          true => 'Safe browsing on',
+          false => 'Safe browsing off',
+          null => 'Safe browsing status unknown',
+        };
+        return Tooltip(
+          message: subtitle,
+          child: _ControlTile(
+            icon: Icons.public_rounded,
+            color: color,
+            title: 'Web filter',
+            subtitle: subtitle,
+            badge: switch (enabled) {
+              true => 'ON',
+              false => 'OFF',
+              null => 'UNKNOWN',
+            },
+            badgeColor: color,
+            onTap: () => _open(context),
+          ),
+        );
+      },
     );
   }
 }
@@ -408,20 +463,26 @@ class _FamilyControlsState extends State<_FamilyControls> {
   @override
   Widget build(BuildContext context) {
     final stream = _stream;
-    if (stream == null) return const _ControlsCard(familyId: null);
+    if (stream == null) {
+      return const _ControlsCard(familyId: null, isDemo: true);
+    }
     return StreamBuilder<String>(
       stream: stream,
       builder: (context, snap) {
         final familyId = snap.data ?? '';
-        return _ControlsCard(familyId: familyId.isEmpty ? null : familyId);
+        return _ControlsCard(
+          familyId: familyId.isEmpty ? null : familyId,
+          isDemo: false,
+        );
       },
     );
   }
 }
 
 class _ControlsCard extends StatelessWidget {
-  const _ControlsCard({required this.familyId});
+  const _ControlsCard({required this.familyId, required this.isDemo});
   final String? familyId;
+  final bool isDemo;
 
   @override
   Widget build(BuildContext context) {
@@ -452,7 +513,12 @@ class _ControlsCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: AppSpacing.sm),
-              Expanded(child: _WebFilterControlTile(familyId: familyId)),
+              Expanded(
+                child: _WebFilterControlTile(
+                  familyId: familyId,
+                  isDemo: isDemo,
+                ),
+              ),
             ],
           ),
         ),

@@ -8,10 +8,14 @@ class AppRuleData {
   final bool blocked;
   final int dailyLimitMinutes;
   final bool bankingAllowed;
+
+  /// Child scope only: this child may use the app despite a family-wide block.
+  final bool allowed;
   const AppRuleData({
     this.blocked = false,
     this.dailyLimitMinutes = 0,
     this.bankingAllowed = false,
+    this.allowed = false,
   });
 }
 
@@ -127,8 +131,26 @@ class AppRulesRepository {
           dailyLimitMinutes:
               (d.data()['dailyLimitMinutes'] as num?)?.toInt() ?? 0,
           bankingAllowed: d.data()['bankingAllowed'] == true,
+          allowed: d.data()['allowed'] == true,
         ),
     };
+  }
+
+  /// Children with an exception per package, among [children] (id -> name).
+  Future<Map<String, List<String>>> loadExceptions(
+    String familyId,
+    Map<String, String> children,
+  ) async {
+    final out = <String, List<String>>{};
+    for (final entry in children.entries) {
+      final snap = await _col(familyId, entry.key)
+          .where('allowed', isEqualTo: true)
+          .get();
+      for (final d in snap.docs) {
+        (out[d.id] ??= <String>[]).add(entry.value);
+      }
+    }
+    return out;
   }
 
   /// Saves a rule. When [childId] is set, it applies only to that child;
@@ -140,6 +162,7 @@ class AppRulesRepository {
     required bool blocked,
     required int dailyLimitMinutes,
     required bool bankingAllowed,
+    bool allowed = false,
     String? childId,
   }) => setRules(
         familyId,
@@ -148,6 +171,7 @@ class AppRulesRepository {
         blocked: blocked,
         dailyLimitMinutes: dailyLimitMinutes,
         bankingAllowed: bankingAllowed,
+        allowed: allowed,
         childId: childId,
       );
 
@@ -160,6 +184,7 @@ class AppRulesRepository {
     required bool blocked,
     required int dailyLimitMinutes,
     required bool bankingAllowed,
+    bool allowed = false,
     String? childId,
   }) {
     final col = _col(familyId, childId);
@@ -170,6 +195,7 @@ class AppRulesRepository {
         'blocked': blocked,
         'dailyLimitMinutes': dailyLimitMinutes,
         'bankingAllowed': bankingAllowed,
+        if (childId != null && childId.isNotEmpty) 'allowed': allowed,
       }, SetOptions(merge: true));
     }
     return batch.commit();

@@ -12,19 +12,34 @@ object ChildStore {
     private const val KEY_CHILD = "childId"
     private const val KEY_FAMILY_NAME = "familyName"
 
-    // "Banking mode" / lockbox state. When a required protection is off we
-    // suspend every app except the allow-list; these keys let the state survive
-    // a service restart so we can precisely undo it when protections return.
+    // Legacy keys are read-only until their OS changes have been undone.
     private const val KEY_LOCKBOX = "lockboxActive"
     private const val KEY_LOCKBOX_SINCE = "lockboxSince"
     private const val KEY_LOCKBOX_SUSPENDED = "lockboxSuspended"
-
-    // Set while the child has tapped "Temporary Access": we deliberately turned
-    // monitoring off (and, as Device Owner, denied our own call-log/SMS) for a
-    // banking session. The flag lets the enforcement service restore those
-    // permissions automatically once protection is turned back on.
     private const val KEY_TEMP_ACCESS = "tempAccess"
     private const val KEY_TEMP_NOTICE = "tempAccessNotice"
+    private const val KEY_TEMP_RESTORED = "legacyTempAccessRestoredV1"
+    private const val KEY_TEMP_RESTORE_PENDING = "legacyTempAccessRestorePendingV1"
+    private const val KEY_LOCKBOX_MIGRATED = "legacyLockboxMigratedV1"
+    private const val KEY_SELECTIVE_SUSPENDED = "selectiveSuspendedV1"
+    private const val KEY_TEMP_SINCE = "tempAccessSince"
+    private const val KEY_TEMP_PAUSED = "tempAccessWasPaused"
+
+    // Versioned, pairing-scoped snapshots distinguish unknown rules from empty rules.
+    private const val KEY_RULES_FAMILY = "explicitRulesV1FamilyId"
+    private const val KEY_RULES_CHILD = "explicitRulesV1ChildId"
+    private const val KEY_FAMILY_BLOCKED = "explicitRulesV1FamilyBlocked"
+    private const val KEY_CHILD_BLOCKED = "explicitRulesV1ChildBlocked"
+    private const val KEY_CHILD_ALLOWED = "explicitRulesV1ChildAllowed"
+    private const val KEY_FAMILY_CONFIRMED = "explicitRulesV1FamilyConfirmed"
+    private const val KEY_CHILD_CONFIRMED = "explicitRulesV1ChildConfirmed"
+    private const val KEY_RULE_SUSPENSIONS = "explicitRulesV1SuspensionCandidates"
+
+    private val LEGACY_CLEANUP_KEYS = setOf(
+        KEY_LOCKBOX, KEY_LOCKBOX_SINCE, KEY_LOCKBOX_SUSPENDED,
+        KEY_TEMP_ACCESS, KEY_TEMP_NOTICE, KEY_TEMP_RESTORED, KEY_LOCKBOX_MIGRATED,
+        KEY_SELECTIVE_SUSPENDED, KEY_TEMP_SINCE, KEY_TEMP_PAUSED, KEY_TEMP_RESTORE_PENDING,
+    )
 
     // UI theme: "system" (default), "light" or "dark".
     private const val KEY_THEME = "themeMode"
@@ -78,6 +93,7 @@ object ChildStore {
 
     /** Whether a VPN was up last time we looked, so only changes are alerted. */
     private const val KEY_VPN_ACTIVE = "vpnActive"
+    private const val KEY_SAFE_BROWSING = "safeBrowsingEnabled"
 
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -230,6 +246,12 @@ object ChildStore {
     fun vpnActive(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_VPN_ACTIVE, false)
 
+    fun safeBrowsingEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_SAFE_BROWSING, true)
+
+    fun setSafeBrowsingEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_SAFE_BROWSING, enabled).apply()
+    }
+
     fun setVpnActive(ctx: Context, value: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_VPN_ACTIVE, value).apply()
     }
@@ -248,7 +270,11 @@ object ChildStore {
     /** Drops the pairing and every history captured for that family, so a
      *  re-pair never hands the old family's browsing/chat data to the new one. */
     fun clear(ctx: Context) {
-        prefs(ctx).edit().clear().apply()
+        val p = prefs(ctx)
+        val edit = p.edit()
+        // Unpairing must not discard unfinished OS cleanup.
+        p.all.keys.filterNot { it in LEGACY_CLEANUP_KEYS }.forEach { edit.remove(it) }
+        edit.apply()
         WebHistoryStore.init(ctx)
         WebHistoryStore.clearAll()
         YoutubeStore.init(ctx)
@@ -259,52 +285,178 @@ object ChildStore {
         MessageStore.resetForClear()
     }
 
-    // ----- Lockbox / banking-mode state -----
-
-    fun lockboxActive(ctx: Context): Boolean =
-        prefs(ctx).getBoolean(KEY_LOCKBOX, false)
-
-    fun lockboxSince(ctx: Context): Long =
-        prefs(ctx).getLong(KEY_LOCKBOX_SINCE, 0L)
-
-    /** The exact packages we suspended when entering lockbox, so exit is precise. */
+    // Only recorded legacy suspensions are eligible for migration.
     fun lockboxSuspended(ctx: Context): Set<String> =
-        prefs(ctx).getStringSet(KEY_LOCKBOX_SUSPENDED, emptySet()) ?: emptySet()
-
-    fun enterLockbox(ctx: Context, suspended: Set<String>, since: Long) {
-        prefs(ctx).edit()
-            .putBoolean(KEY_LOCKBOX, true)
-            .putLong(KEY_LOCKBOX_SINCE, since)
-            .putStringSet(KEY_LOCKBOX_SUSPENDED, suspended)
-            .apply()
-    }
-
-    fun exitLockbox(ctx: Context) {
-        prefs(ctx).edit()
-            .putBoolean(KEY_LOCKBOX, false)
-            .remove(KEY_LOCKBOX_SINCE)
-            .remove(KEY_LOCKBOX_SUSPENDED)
-            .apply()
-    }
-
-    // ----- Temporary Access (banking) state -----
+        prefs(ctx).getStringSet(KEY_LOCKBOX_SUSPENDED, emptySet())?.toSet() ?: emptySet()
 
     fun tempAccess(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_TEMP_ACCESS, false)
 
-    fun setTempAccess(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_TEMP_ACCESS, on).apply()
-    }
-
-    /**
-     * Whether the banking-mode notice is still owed. Outlives [tempAccess],
-     * which clears as soon as accessibility is back on: the notice has to stay
-     * until *every* protection the session switched off is granted again.
-     */
     fun tempAccessNotice(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_TEMP_NOTICE, false)
 
-    fun setTempAccessNotice(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_TEMP_NOTICE, on).apply()
+    fun temporaryAccessSince(ctx: Context): Long = prefs(ctx).getLong(KEY_TEMP_SINCE, 0L)
+
+    fun beginTemporaryAccess(ctx: Context): Boolean = prefs(ctx).edit()
+        .putBoolean(KEY_TEMP_ACCESS, true)
+        .putBoolean(KEY_TEMP_NOTICE, true)
+        .putLong(KEY_TEMP_SINCE, System.currentTimeMillis())
+        .putBoolean(KEY_TEMP_PAUSED, false)
+        .commit()
+
+    fun finishTemporaryAccess(ctx: Context): Boolean = prefs(ctx).edit()
+        .remove(KEY_TEMP_ACCESS)
+        .remove(KEY_TEMP_NOTICE)
+        .remove(KEY_TEMP_SINCE)
+        .remove(KEY_TEMP_PAUSED)
+        .commit()
+
+    fun markTemporaryAccessPaused(ctx: Context) {
+        prefs(ctx).edit().putBoolean(KEY_TEMP_PAUSED, true).apply()
+    }
+
+    fun temporaryAccessWasPaused(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_TEMP_PAUSED, temporaryAccessSince(ctx) == 0L)
+
+    fun selectiveSuspensions(ctx: Context): Set<String> =
+        prefs(ctx).getStringSet(KEY_SELECTIVE_SUSPENDED, emptySet())?.toSet() ?: emptySet()
+
+    fun saveSelectiveSuspensions(ctx: Context, packages: Set<String>): Boolean =
+        prefs(ctx).edit().putStringSet(KEY_SELECTIVE_SUSPENDED, HashSet(packages)).commit()
+
+    fun legacyTempAccessRestored(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_TEMP_RESTORED, false)
+
+    fun markLegacyTempAccessRestored(ctx: Context): Boolean =
+        prefs(ctx).edit().putBoolean(KEY_TEMP_RESTORED, true).remove(KEY_TEMP_RESTORE_PENDING).commit()
+
+    fun legacyTemporaryRestorePending(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_TEMP_RESTORE_PENDING, false)
+
+    fun rememberLegacyTemporaryRestore(ctx: Context): Boolean =
+        prefs(ctx).edit().putBoolean(KEY_TEMP_RESTORE_PENDING, true).commit()
+
+    fun legacyLockboxMigrated(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_LOCKBOX_MIGRATED, false)
+
+    // Call only after successful suspension cleanup and temporary-state restoration.
+    fun finishLegacyLockboxMigration(ctx: Context): Boolean =
+        prefs(ctx).edit()
+            .remove(KEY_LOCKBOX)
+            .remove(KEY_LOCKBOX_SINCE)
+            .remove(KEY_LOCKBOX_SUSPENDED)
+            .putBoolean(KEY_LOCKBOX_MIGRATED, true)
+            .commit()
+
+    internal fun explicitAppRules(ctx: Context): ExplicitAppRulesSnapshot {
+        val familyId = familyId(ctx).orEmpty()
+        val childId = childId(ctx).orEmpty()
+        return try {
+            val p = prefs(ctx)
+            ExplicitAppRulesSnapshot.restore(
+                familyId, childId,
+                p.getString(KEY_RULES_FAMILY, null),
+                p.getString(KEY_RULES_CHILD, null),
+                p.getStringSet(KEY_FAMILY_BLOCKED, null),
+                p.getStringSet(KEY_CHILD_BLOCKED, null),
+                p.getBoolean(KEY_FAMILY_CONFIRMED, false),
+                p.getBoolean(KEY_CHILD_CONFIRMED, false),
+                p.getStringSet(KEY_RULE_SUSPENSIONS, emptySet()).orEmpty(),
+                p.getStringSet(KEY_CHILD_ALLOWED, null),
+            )
+        } catch (e: Exception) {
+            Diag.warn(ctx, "readExplicitAppRules", e)
+            ExplicitAppRulesSnapshot(familyId, childId)
+        }
+    }
+
+    internal fun saveExplicitAppRules(ctx: Context, rules: ExplicitAppRulesSnapshot): Boolean {
+        if (!rules.matches(familyId(ctx), childId(ctx))) return false
+        return try {
+            val saved = prefs(ctx).edit()
+                .putString(KEY_RULES_FAMILY, rules.familyId)
+                .putString(KEY_RULES_CHILD, rules.childId)
+                .putStringSet(KEY_FAMILY_BLOCKED, rules.familyBlocked?.let { HashSet(it) })
+                .putStringSet(KEY_CHILD_BLOCKED, rules.childBlocked?.let { HashSet(it) })
+                .putStringSet(KEY_CHILD_ALLOWED, rules.childAllowed?.let { HashSet(it) })
+                .putBoolean(KEY_FAMILY_CONFIRMED, rules.familyConfirmed)
+                .putBoolean(KEY_CHILD_CONFIRMED, rules.childConfirmed)
+                .putStringSet(KEY_RULE_SUSPENSIONS, HashSet(rules.suspensionCandidates))
+                .commit()
+            if (!saved) Diag.warn(ctx, "saveExplicitAppRules", IllegalStateException("Rules not persisted"))
+            saved
+        } catch (e: Exception) {
+            Diag.warn(ctx, "saveExplicitAppRules", e)
+            false
+        }
+    }
+}
+
+// Cached blocks may add protection; only confirmed scopes authorize releases.
+internal data class ExplicitAppRulesSnapshot(
+    val familyId: String,
+    val childId: String,
+    val familyBlocked: Set<String>? = null,
+    val childBlocked: Set<String>? = null,
+    val familyConfirmed: Boolean = false,
+    val childConfirmed: Boolean = false,
+    val suspensionCandidates: Set<String> = emptySet(),
+    // Parent-granted exceptions to family-wide blocks for this child only.
+    val childAllowed: Set<String>? = null,
+) {
+    val blocked: Set<String> get() =
+        (familyBlocked.orEmpty() - childAllowed.orEmpty()) + childBlocked.orEmpty()
+    val complete: Boolean get() = matches(familyId, childId) &&
+        familyConfirmed && childConfirmed && familyBlocked != null && childBlocked != null
+
+    fun matches(familyId: String?, childId: String?): Boolean =
+        this.familyId.isNotBlank() && this.childId.isNotBlank() &&
+            this.familyId == familyId && this.childId == childId
+
+    fun withFamilySnapshot(blocked: Set<String>, confirmed: Boolean) = copy(
+        familyBlocked = if (confirmed) blocked.toSet() else familyBlocked.orEmpty() + blocked,
+        familyConfirmed = familyConfirmed || confirmed,
+    )
+
+    // A cached snapshot may withdraw exceptions but never grant new ones.
+    fun withChildSnapshot(
+        blocked: Set<String>,
+        confirmed: Boolean,
+        allowed: Set<String> = emptySet(),
+    ) = copy(
+        childBlocked = if (confirmed) blocked.toSet() else childBlocked.orEmpty() + blocked,
+        childAllowed = if (confirmed) allowed.toSet() else childAllowed.orEmpty() intersect allowed,
+        childConfirmed = childConfirmed || confirmed,
+    )
+
+    fun legacyReleaseCandidates(
+        suspended: Set<String>,
+        additionalBlocked: Set<String> = emptySet(),
+    ): Set<String>? = if (complete) suspended - blocked - additionalBlocked else null
+
+    companion object {
+        fun restore(
+            familyId: String,
+            childId: String,
+            storedFamilyId: String?,
+            storedChildId: String?,
+            familyBlocked: Set<String>?,
+            childBlocked: Set<String>?,
+            familyConfirmed: Boolean,
+            childConfirmed: Boolean,
+            suspensionCandidates: Set<String> = emptySet(),
+            childAllowed: Set<String>? = null,
+        ): ExplicitAppRulesSnapshot {
+            val empty = ExplicitAppRulesSnapshot(familyId, childId)
+            if (!empty.matches(storedFamilyId, storedChildId)) return empty
+            return empty.copy(
+                familyBlocked = familyBlocked?.toSet(),
+                childBlocked = childBlocked?.toSet(),
+                familyConfirmed = familyConfirmed && familyBlocked != null,
+                childConfirmed = childConfirmed && childBlocked != null,
+                suspensionCandidates = suspensionCandidates.toSet(),
+                childAllowed = childAllowed?.toSet(),
+            )
+        }
     }
 }

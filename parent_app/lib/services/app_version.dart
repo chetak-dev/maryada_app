@@ -6,7 +6,9 @@ import 'package:package_info_plus/package_info_plus.dart';
 class AppVersion {
   AppVersion._();
 
-  /// "v1.0.0(1000)": the name people read plus the real build number.
+  static const releaseRevision = 3;
+
+  /// Display revision is independent of the monotonic package build code.
   static String label = '';
 
   /// The build number Android compares when deciding whether an APK is newer.
@@ -15,11 +17,13 @@ class AppVersion {
   static Future<void> load() async {
     try {
       final info = await PackageInfo.fromPlatform();
-      label = 'v${info.version}(${info.buildNumber})';
+      label = displayLabel(info.version);
       build = int.tryParse(info.buildNumber) ?? 0;
     } catch (_) {
       label = '';
       build = 0;
     }
   }
+
+  static String displayLabel(String version) => 'v$version($releaseRevision)';
 }

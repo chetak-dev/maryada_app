@@ -19,25 +19,16 @@ import android.webkit.WebView
  */
 class BlockActivity : Activity() {
 
+    private lateinit var web: WebView
+
     @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
-        val message = intent.getStringExtra(EXTRA_MESSAGE).orEmpty()
-        val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-
-        val web = WebView(this).apply {
+        web = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = false
             isVerticalScrollBarEnabled = false
             addJavascriptInterface(Bridge(), "Android")
-            val params = buildList {
-                if (host.isNotEmpty()) add("site=" + Uri.encode(host))
-                if (message.isNotEmpty()) add("msg=" + Uri.encode(message))
-                if (title.isNotEmpty()) add("title=" + Uri.encode(title))
-            }
-            val query = if (params.isEmpty()) "" else "?" + params.joinToString("&")
-            loadUrl("file:///android_asset/blocked.html$query")
         }
         setContentView(
             web,
@@ -46,6 +37,24 @@ class BlockActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
+        showReason(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        showReason(intent)
+    }
+
+    private fun showReason(intent: Intent) {
+        val params = listOf(
+            "site" to EXTRA_HOST, "msg" to EXTRA_MESSAGE,
+            "title" to EXTRA_TITLE,
+        ).mapNotNull { (parameter, extra) ->
+            intent.getStringExtra(extra)?.takeIf { it.isNotEmpty() }?.let { "$parameter=${Uri.encode(it)}" }
+        }
+        val query = if (params.isEmpty()) "" else "?" + params.joinToString("&")
+        web.loadUrl("file:///android_asset/blocked.html$query")
     }
 
     @Deprecated("Deprecated in Java")
@@ -79,5 +88,6 @@ class BlockActivity : Activity() {
         const val EXTRA_HOST = "host"
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_REASON = "reason"
     }
 }

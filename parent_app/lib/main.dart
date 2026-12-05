@@ -4,8 +4,10 @@ import 'firebase/firebase_bootstrap.dart';
 import 'screens/auth/auth_gate.dart';
 import 'services/app_version.dart';
 import 'services/removal_watch.dart';
+import 'services/safe_browsing_watch.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
+import 'widgets/safe_browsing_banner.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -14,6 +16,12 @@ void main() async {
   await AppVersion.load();
   if (FirebaseBootstrap.isReady) await RemovalWatch.start();
   runApp(const GuardNestApp());
+  if (FirebaseBootstrap.isReady) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      SafeBrowsingWatch.instance.start();
+      RemovalWatch.watchForeground();
+    });
+  }
 }
 
 /// GuardNest — the parent (guardian) app. Transparent, tamper-resistant family
@@ -32,6 +40,9 @@ class GuardNestApp extends StatelessWidget {
           theme: AppTheme.light(),
           darkTheme: AppTheme.dark(),
           themeMode: mode,
+          builder: (context, child) => SafeBrowsingWarningHost(
+            child: child ?? const SizedBox.shrink(),
+          ),
           home: const AuthGate(),
         );
       },

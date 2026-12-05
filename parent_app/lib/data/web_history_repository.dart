@@ -1,8 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'db.dart';
+import 'website_input.dart';
 
-/// A single web lookup recorded by the child's DNS filter.
+/// A browser navigation recorded from the child's address bar.
 class WebVisit {
   final String domain;
   final DateTime? at;
@@ -182,10 +183,6 @@ class WebHistoryRepository {
   }
 
   String _normaliseDomain(String raw) {
-    var value = raw.trim().toLowerCase();
-    final uri = Uri.tryParse(value.contains('://') ? value : 'https://$value');
-    if (uri != null && uri.host.isNotEmpty) value = uri.host;
-    value = value.replaceFirst(RegExp(r'^www\.'), '');
-    return value.endsWith('.') ? value.substring(0, value.length - 1) : value;
+    return normalizeVisitedDomain(raw);
   }
 }
