@@ -49,6 +49,7 @@ object ChildStore {
 
     // The last server-side history wipe this device has honoured locally.
     private const val KEY_HISTORY_CLEARED = "historyClearedAt"
+    private const val KEY_USAGE_REPORTED_THROUGH = "usageReportedThrough"
 
     // The name the parent gave this device when generating the pairing code.
     private const val KEY_DEVICE_NAME = "deviceName"
@@ -94,6 +95,12 @@ object ChildStore {
     /** Whether a VPN was up last time we looked, so only changes are alerted. */
     private const val KEY_VPN_ACTIVE = "vpnActive"
     private const val KEY_SAFE_BROWSING = "safeBrowsingEnabled"
+    private const val KEY_OTHER_BROWSERS_BLOCKED = "otherBrowsersBlocked"
+    private const val KEY_ALLOWED_BROWSERS = "allowedBrowsers"
+    private const val KEY_BLOCKED_BROWSERS = "blockedBrowsers"
+    private const val KEY_YOUTUBE_IN_BROWSER = "youtubeInBrowserAllowed"
+    private const val KEY_ALLOW_INCOGNITO = "allowIncognito"
+    private const val KEY_POLICY_EXPIRES = "webPolicyExpiresAt"
 
     private fun prefs(ctx: Context) =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -127,6 +134,14 @@ object ChildStore {
 
     fun setHistoryClearedAt(ctx: Context, at: Long) {
         prefs(ctx).edit().putLong(KEY_HISTORY_CLEARED, at).apply()
+    }
+
+    /** Last finished day (yyyy-MM-dd) whose usage reached the server. */
+    fun usageReportedThrough(ctx: Context): String? =
+        prefs(ctx).getString(KEY_USAGE_REPORTED_THROUGH, null)
+
+    fun setUsageReportedThrough(ctx: Context, date: String) {
+        prefs(ctx).edit().putString(KEY_USAGE_REPORTED_THROUGH, date).apply()
     }
 
     fun deviceName(ctx: Context): String =
@@ -246,11 +261,37 @@ object ChildStore {
     fun vpnActive(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_VPN_ACTIVE, false)
 
-    fun safeBrowsingEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_SAFE_BROWSING, true)
-
-    fun setSafeBrowsingEnabled(ctx: Context, enabled: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_SAFE_BROWSING, enabled).apply()
+    internal fun webPolicy(ctx: Context): RawWebPolicy = prefs(ctx).let {
+        RawWebPolicy(
+            safeBrowsingEnabled = it.getBoolean(KEY_SAFE_BROWSING, true),
+            otherBrowsersBlocked = it.getBoolean(KEY_OTHER_BROWSERS_BLOCKED, true),
+            allowedBrowsers = it.getStringSet(KEY_ALLOWED_BROWSERS, null)?.toSet().orEmpty(),
+            blockedBrowsers = it.getStringSet(KEY_BLOCKED_BROWSERS, null)?.toSet().orEmpty(),
+            youtubeInBrowserAllowed = it.getBoolean(KEY_YOUTUBE_IN_BROWSER, false),
+            allowIncognito = it.getBoolean(KEY_ALLOW_INCOGNITO, false),
+            expiresAt = it.getStringSet(KEY_POLICY_EXPIRES, null).orEmpty().mapNotNull { entry ->
+                val split = entry.lastIndexOf('=')
+                entry.substring(split + 1).toLongOrNull()?.let { at -> entry.substring(0, split) to at }
+            }.toMap(),
+        )
     }
+
+    internal fun setWebPolicy(ctx: Context, policy: RawWebPolicy) {
+        prefs(ctx).edit()
+            .putBoolean(KEY_SAFE_BROWSING, policy.safeBrowsingEnabled)
+            .putBoolean(KEY_OTHER_BROWSERS_BLOCKED, policy.otherBrowsersBlocked)
+            .putStringSet(KEY_ALLOWED_BROWSERS, HashSet(policy.allowedBrowsers))
+            .putStringSet(KEY_BLOCKED_BROWSERS, HashSet(policy.blockedBrowsers))
+            .putBoolean(KEY_YOUTUBE_IN_BROWSER, policy.youtubeInBrowserAllowed)
+            .putBoolean(KEY_ALLOW_INCOGNITO, policy.allowIncognito)
+            .putStringSet(KEY_POLICY_EXPIRES, policy.expiresAt.mapTo(HashSet()) { (k, v) -> "$k=$v" })
+            .apply()
+    }
+
+    internal fun effectiveWebPolicy(ctx: Context): EffectiveWebPolicy =
+        webPolicy(ctx).effective(TrustedClock.now(ctx))
+
+    internal fun browserAccess(ctx: Context): BrowserAccess = effectiveWebPolicy(ctx).browsers
 
     fun setVpnActive(ctx: Context, value: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_VPN_ACTIVE, value).apply()
@@ -428,6 +469,10 @@ internal data class ExplicitAppRulesSnapshot(
         childAllowed = if (confirmed) allowed.toSet() else childAllowed.orEmpty() intersect allowed,
         childConfirmed = childConfirmed || confirmed,
     )
+
+    // A timed exception that has ended stops lifting the family block without waiting for a snapshot.
+    fun withoutAllowed(expired: Set<String>) =
+        if (childAllowed.isNullOrEmpty() || expired.isEmpty()) this else copy(childAllowed = childAllowed - expired)
 
     fun legacyReleaseCandidates(
         suspended: Set<String>,

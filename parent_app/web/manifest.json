@@ -1,12 +1,12 @@
 {
     "name": "Maryada Host",
-    "short_name": "Maryada Host",
+    "short_name": "Maryada",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#4338CA",
+    "theme_color": "#4338CA",
+    "description": "Maryada for parents: see your children's devices, alerts and protection settings.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {

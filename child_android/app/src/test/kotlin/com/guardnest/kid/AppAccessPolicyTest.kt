@@ -67,12 +67,40 @@ class AppAccessPolicyTest {
     }
 
     @Test
-    fun `other browsers always explain Chrome only`() {
+    fun `other browsers are blocked by default`() {
         for (browser in Pkgs.BROWSERS - chrome) {
             assertEquals(browser, AppRestriction.OTHER_BROWSER, reason(browser))
             assertEquals(browser, AppRestriction.OTHER_BROWSER, reason(browser, AppMonitoringState(false, false)))
         }
-        assertEquals("Only Chrome is allowed", AppRestriction.OTHER_BROWSER.title)
+        assertEquals("Browser not allowed", AppRestriction.OTHER_BROWSER.title)
+    }
+
+    @Test
+    fun `site admin can allow other browsers while parent and permission locks still apply`() {
+        val firefox = "org.mozilla.firefox"
+        val open = BrowserAccess(blockUnlisted = false)
+        assertNull(reason(firefox, AppMonitoringState(true, true, open)))
+        assertEquals(AppRestriction.ACCESSIBILITY, reason(firefox, AppMonitoringState(false, true, open)))
+        assertEquals(AppRestriction.PARENT, reason(firefox, AppMonitoringState(true, true, open), setOf(firefox)))
+        val installed = setOf(chrome, firefox)
+        val allowed = AppMonitoringState(true, true, open)
+        assertEquals(emptySet<String>(), AppAccessPolicy.automaticBlocks(installed, own, allowed))
+        assertEquals(setOf(firefox), AppAccessPolicy.releasable(setOf(firefox),
+            AppAccessPolicy.automaticBlocks(installed, own, allowed), confirmed()))
+    }
+
+    @Test
+    fun `site admin can choose individual browsers including Chrome`() {
+        val firefox = "org.mozilla.firefox"
+        val brave = "com.brave.browser"
+        val choice = AppMonitoringState(true, true, BrowserAccess(allowed = setOf(firefox), blocked = setOf(chrome)))
+        assertNull(reason(firefox, choice))
+        assertEquals(AppRestriction.OTHER_BROWSER, reason(chrome, choice))
+        assertEquals(AppRestriction.OTHER_BROWSER, reason(brave, choice))
+        val openExceptBrave = AppMonitoringState(true, true, BrowserAccess(blockUnlisted = false, blocked = setOf(brave)))
+        assertEquals(AppRestriction.OTHER_BROWSER, reason(brave, openExceptBrave))
+        assertNull(reason(firefox, openExceptBrave))
+        assertNull(reason(banking, AppMonitoringState(true, true, BrowserAccess(blocked = setOf(banking)))))
     }
 
     @Test

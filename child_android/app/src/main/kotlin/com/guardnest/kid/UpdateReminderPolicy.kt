@@ -1,10 +1,10 @@
 package com.guardnest.kid
 
 internal object UpdateReminderPolicy {
-    const val AUTO_CHECK_INTERVAL_MS = 3L * 60 * 60 * 1000
-    const val REMINDER_INTERVAL_MS = 6L * 60 * 60 * 1000
-    const val AUTO_ATTEMPT_BASE_INTERVAL_MS = 6L * 60 * 60 * 1000
-    const val AUTO_ATTEMPT_MAX_INTERVAL_MS = 24L * 60 * 60 * 1000
+    const val AUTO_CHECK_INTERVAL_MS = 1L * 60 * 60 * 1000
+    const val REMINDER_INTERVAL_MS = 2L * 60 * 60 * 1000
+    const val AUTO_ATTEMPT_BASE_INTERVAL_MS = 2L * 60 * 60 * 1000
+    const val AUTO_ATTEMPT_MAX_INTERVAL_MS = 8L * 60 * 60 * 1000
     const val INSTALL_TIMEOUT_MS = 60L * 60 * 1000
 
     enum class State(val value: String) {
@@ -33,13 +33,13 @@ internal object UpdateReminderPolicy {
         else -> AUTO_ATTEMPT_MAX_INTERVAL_MS
     }
 
+    // A dismissed install prompt is offered again; running installs are never doubled.
     fun automaticInstallDue(
         now: Long,
         lastAttemptAt: Long?,
         attemptCount: Int,
-        deviceOwner: Boolean,
         state: State,
-    ): Boolean = deviceOwner && (state == State.AVAILABLE || state == State.FAILED) &&
+    ): Boolean = (state == State.AVAILABLE || state == State.FAILED || state == State.ACTION_REQUIRED) &&
         elapsed(now, lastAttemptAt, automaticAttemptInterval(attemptCount))
 
     fun recoverState(state: State, now: Long, lastAttemptAt: Long?, workerActive: Boolean): State {

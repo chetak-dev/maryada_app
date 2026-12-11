@@ -21,12 +21,14 @@ import '../../widgets/typed_danger_dialog.dart';
 import '../../widgets/whatsapp_mark.dart';
 import '../activity/activity_screen.dart';
 import '../app_rules/app_rules_screen.dart';
+import '../app_usage/app_usage_screen.dart';
 import '../call_history/call_history_screen.dart';
 import '../chat_history/chat_history_screen.dart';
 import '../location/location_screen.dart';
 import '../pair_device/pair_device_screen.dart';
 import '../sms_history/sms_history_screen.dart';
 import '../youtube_history/youtube_history_screen.dart';
+import 'device_list_card.dart';
 
 /// Per-child control center: the profile's devices, and the activity and rule
 /// areas that open scoped to the selected device.
@@ -56,6 +58,7 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_onScroll);
     if (Db.ready) {
       _updateSub = AppUpdateRepository.instance.watch().listen((c) {
         if (mounted) setState(() => _latestVersionCode = c.versionCode);
@@ -78,7 +81,18 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
   void dispose() {
     _updateSub?.cancel();
     _kidsSub?.cancel();
+    _scroll.dispose();
+    _collapsed.dispose();
     super.dispose();
+  }
+
+  final _scroll = ScrollController();
+  final _headerKey = GlobalKey();
+  final _collapsed = ValueNotifier<bool>(false);
+
+  void _onScroll() {
+    final header = _headerKey.currentContext?.size?.height ?? 120;
+    _collapsed.value = _scroll.offset > header - 16;
   }
 
   /// Which device's data the feature screens show. Null means every device.
@@ -253,65 +267,78 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
     final erroring = devices.where((d) => d.hasRecentError).toList();
     return Scaffold(
       appBar: AppBar(
-        title: Text(_name),
-      ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // Pinned: which child you are looking at, and their status. Both
-          // scrolled away, so half way down the page there was nothing
-          // saying whose data was on screen.
-          Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpacing.md,
-              AppSpacing.sm,
-              AppSpacing.md,
-              0,
+        // Once the profile card scrolls away its essentials move up here, so
+        // the page always says whose data is on screen.
+        title: ValueListenableBuilder<bool>(
+          valueListenable: _collapsed,
+          builder: (context, collapsed, _) => AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            transitionBuilder: (child, anim) => FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween(begin: const Offset(0, 0.3), end: Offset.zero).animate(anim),
+                child: child,
+              ),
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (Db.ready)
-                  _ChildSwitcher(currentId: child.id, onSelect: _switchTo),
-                if (familyId != null && Db.ready)
-                  StreamBuilder<List<FamilyTag>>(
-                    stream: TagsRepository.instance.watch(familyId),
-                    builder: (context, snap) {
-                      final all = snap.data ?? const <FamilyTag>[];
-                      return _ProfileHeaderCard(
-                        name: _name,
-                        child: child,
-                        devices: devices,
-                        faulty: faulty,
-                        tags: all
-                            .where((t) => child.tagIds.contains(t.id))
-                            .toList(),
-                        onEdit: canEdit
-                            ? () => _editProfile(familyId, child, all)
-                            : null,
-                      );
-                    },
-                  )
-                else
-                  _ProfileHeaderCard(
+            child: collapsed
+                ? _CompactIdentity(
+                    key: const ValueKey('compact'),
                     name: _name,
                     child: child,
                     devices: devices,
-                    faulty: faulty,
-                  ),
-              ],
-            ),
+                    selectedDeviceId: _deviceId,
+                    onSelectDevice: (id) => setState(() => _deviceId = id),
+                  )
+                : Text(_name, key: const ValueKey('title')),
           ),
-          const SizedBox(height: AppSpacing.md),
-          Expanded(
-            child: ListView(
+        ),
+      ),
+      body: ListView(
+              controller: _scroll,
               padding: const EdgeInsets.fromLTRB(
                 AppSpacing.md,
-                0,
+                AppSpacing.sm,
                 AppSpacing.md,
                 AppSpacing.xxl,
               ),
               children: [
+                KeyedSubtree(
+                  key: _headerKey,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (Db.ready)
+                        _ChildSwitcher(currentId: child.id, onSelect: _switchTo),
+                      if (familyId != null && Db.ready)
+                        StreamBuilder<List<FamilyTag>>(
+                          stream: TagsRepository.instance.watch(familyId),
+                          builder: (context, snap) {
+                            final all = snap.data ?? const <FamilyTag>[];
+                            return _ProfileHeaderCard(
+                              name: _name,
+                              child: child,
+                              devices: devices,
+                              faulty: faulty,
+                              tags: all
+                                  .where((t) => child.tagIds.contains(t.id))
+                                  .toList(),
+                              onEdit: canEdit
+                                  ? () => _editProfile(familyId, child, all)
+                                  : null,
+                            );
+                          },
+                        )
+                      else
+                        _ProfileHeaderCard(
+                          name: _name,
+                          child: child,
+                          devices: devices,
+                          faulty: faulty,
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.md),
                 for (final device in devices)
                   if (device.updatePending) ...[
                     DeviceUpdateCard(device: device),
@@ -496,6 +523,28 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                               ),
                             ),
                           ),
+                        if (familyId != null && has(DeviceFeature.usage))
+                          cell(
+                            _FeatureTile(
+                              icon: Icons.insights_rounded,
+                              color: AppColors.primary,
+                              title: 'App usage',
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => AppUsageScreen(
+                                    childName: child.name,
+                                    familyId: familyId,
+                                    childId: child.id,
+                                    deviceId: effectiveDeviceId,
+                                    deviceLabel: devices.length > 1 && scope.isNotEmpty
+                                        ? scope.first.label
+                                        : null,
+                                    platform: selectedPlatform,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                         if (has(DeviceFeature.appBlocking))
                           cell(
                             _FeatureTile(
@@ -563,9 +612,6 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                   ),
               ],
             ),
-          ),
-        ],
-      ),
     );
   }
 
@@ -679,7 +725,7 @@ class _ProfileHeaderCard extends StatelessWidget {
         : status == ChildStatus.removed;
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(AppSpacing.md),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
         color: AppColors.surfaceOf(context),
         borderRadius: BorderRadius.circular(AppRadius.lg),
@@ -689,29 +735,29 @@ class _ProfileHeaderCard extends StatelessWidget {
       child: Row(
         children: [
           Container(
-            padding: const EdgeInsets.all(2.5),
+            padding: const EdgeInsets.all(2),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               border: Border.all(
                 color: child.paired ? statusColor : AppColors.borderOf(context),
-                width: 2.5,
+                width: 2,
               ),
             ),
             child: CircleAvatar(
-              radius: 26,
+              radius: 18,
               backgroundColor: removed ? AppColors.danger : child.avatarColor,
               child: removed
                   ? const Icon(
                       Icons.gpp_bad_rounded,
                       color: Colors.white,
-                      size: 26,
+                      size: 18,
                     )
                   : Text(
                       name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
                       style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w800,
-                        fontSize: 21,
+                        fontSize: 15,
                       ),
                     ),
             ),
@@ -727,13 +773,13 @@ class _ProfileHeaderCard extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 20,
+                    fontSize: 17,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.3,
                     color: AppColors.textPrimaryOf(context),
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 4),
                 if (!child.paired)
                   Text(
                     'No device linked',
@@ -788,6 +834,108 @@ class _ProfileHeaderCard extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// The profile card shrunk into the app bar: avatar, name and the status of
+/// the device being viewed.
+class _CompactIdentity extends StatelessWidget {
+  const _CompactIdentity({
+    super.key,
+    required this.name,
+    required this.child,
+    required this.devices,
+    this.selectedDeviceId,
+    this.onSelectDevice,
+  });
+
+  final String name;
+  final Child child;
+  final List<Device> devices;
+  final String? selectedDeviceId;
+
+  /// With several devices the status line becomes a device picker, so the
+  /// parent can switch without scrolling back up.
+  final ValueChanged<String>? onSelectDevice;
+
+  @override
+  Widget build(BuildContext context) {
+    Device? device;
+    for (final d in devices) {
+      if (d.id == selectedDeviceId) device = d;
+    }
+    device ??= ProfileStatus.worst(devices);
+    final color = device?.statusColor ?? AppColors.textMuted;
+    final status = device == null
+        ? 'No device linked'
+        : devices.length > 1
+            ? '${device.label} · ${device.statusLabel}'
+            : device.statusLabel;
+    final picker = devices.length > 1 && onSelectDevice != null;
+    final identity = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(1.5),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: color, width: 2),
+          ),
+          child: CircleAvatar(
+            radius: 14,
+            backgroundColor: child.avatarColor,
+            child: Text(
+              name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 13),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Flexible(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                Flexible(
+                  child: Text(status, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: color)),
+                ),
+                if (picker) Icon(Icons.arrow_drop_down_rounded, size: 18, color: color),
+              ]),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (!picker) return identity;
+    return PopupMenuButton<String>(
+      tooltip: 'Switch device',
+      position: PopupMenuPosition.under,
+      onSelected: onSelectDevice,
+      itemBuilder: (_) => [
+        for (final d in devices)
+          PopupMenuItem(
+            value: d.id,
+            child: Row(children: [
+              Icon(d.icon, size: 20, color: d.platformColor),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                  Text(d.label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  Text(d.statusLabel, style: TextStyle(fontSize: 12, color: d.statusColor)),
+                ]),
+              ),
+              if (d.id == device?.id)
+                const Icon(Icons.check_rounded, size: 18, color: AppColors.primary),
+            ]),
+          ),
+      ],
+      child: identity,
     );
   }
 }
@@ -986,9 +1134,9 @@ class _ChildSwitcher extends StatelessWidget {
         // Nothing to switch between with a single child.
         if (kids.length < 2) return const SizedBox.shrink();
         return Padding(
-          padding: const EdgeInsets.only(bottom: AppSpacing.md),
+          padding: const EdgeInsets.only(bottom: AppSpacing.sm),
           child: SizedBox(
-            height: 40,
+            height: 36,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: kids.length,
@@ -1073,10 +1221,9 @@ class _SwitcherChip extends StatelessWidget {
   }
 }
 
-/// The devices attached to this profile, one full-width row each. Squeezing
-/// two side by side (or three into circular chips) cut the status and version
-/// off exactly when a profile had enough devices for them to matter. Tapping
-/// one scopes the feature screens to it.
+/// The devices attached to this profile: a compact strip to pick one (when
+/// there are several) and the selected device's details. Picking one scopes
+/// the feature screens to it.
 class _DeviceList extends StatelessWidget {
   const _DeviceList({
     required this.familyId,
@@ -1236,226 +1383,13 @@ class _DeviceList extends StatelessWidget {
         onSelect(devices.first.id);
       });
     }
-    return Column(
-      children: [
-        for (var i = 0; i < devices.length; i++) ...[
-          if (i > 0) const SizedBox(height: AppSpacing.sm),
-          _DeviceCard(
-            device: devices[i],
-            selected: devices[i].id == selectedId,
-            latestVersionCode: latestVersionCode,
-            onTap: () => onSelect(devices[i].id),
-            onRename: canEdit
-                ? () => _confirmRename(context, devices[i])
-                : null,
-            onRemove: canEdit
-                ? () => _confirmRemove(context, devices[i])
-                : null,
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-/// A device as a full-width card: its platform, the parent's name for it, its
-/// status and the version it is running. Every one of those is per device, so/// they must survive a profile that has several.
-class _DeviceCard extends StatelessWidget {
-  const _DeviceCard({
-    required this.device,
-    required this.selected,
-    required this.onTap,
-    this.latestVersionCode = 0,
-    this.onRename,
-    this.onRemove,
-  });
-
-  final Device device;
-  final bool selected;
-  final int latestVersionCode;
-  final VoidCallback onTap;
-  final VoidCallback? onRename;
-  final VoidCallback? onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    final hasMenu = onRename != null || onRemove != null;
-    return Material(
-      color: AppColors.surfaceOf(context),
-      borderRadius: BorderRadius.circular(AppRadius.lg),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        onTap: onTap,
-        child: Container(
-          padding: EdgeInsets.fromLTRB(
-            AppSpacing.sm + 2,
-            AppSpacing.sm + 2,
-            hasMenu ? 0 : AppSpacing.md,
-            AppSpacing.sm + 2,
-          ),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadius.lg),
-            border: Border.all(
-              color: selected ? AppColors.primary : AppColors.borderOf(context),
-              width: selected ? 2 : 1,
-            ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 46,
-                height: 46,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: device.platformColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(AppRadius.md),
-                ),
-                child: Icon(device.icon, color: device.platformColor, size: 24),
-              ),
-              const SizedBox(width: AppSpacing.sm),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      device.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textPrimaryOf(context),
-                      ),
-                    ),
-                    // Only when it adds something: a device the parent never
-                    // renamed already shows its model as the name.
-                    if (device.deviceModel.isNotEmpty &&
-                        device.deviceModel != device.label)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 1),
-                        child: Text(
-                          device.deviceModel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: AppColors.textMuted,
-                          ),
-                        ),
-                      ),
-                    const SizedBox(height: 3),
-                    // Status and version wrap rather than compete: a long
-                    // status used to push the version off the end of the row.
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: device.statusColor,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              device.statusLabel,
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: device.statusColor,
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (device.versionLabel.isNotEmpty)
-                          Text(
-                            device.versionLabel,
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.textMuted,
-                            ),
-                          ),
-                        // Only worth saying when something is wrong: on a
-                        // healthy device the status already means it reported
-                        // just now, and the extra line was noise.
-                        if (device.severity > 0)
-                          Text(
-                            device.lastSeenLabel,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: device.isSilent
-                                  ? AppColors.warning
-                                  : AppColors.textMuted,
-                            ),
-                          ),
-                        // An OTA is otherwise invisible until it lands.
-                        if (latestVersionCode > 0 &&
-                            device.appVersionCode > 0 &&
-                            device.appVersionCode < latestVersionCode)
-                          Text(
-                            'Update pending',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.warning,
-                            ),
-                          ),
-                      ],
-                    ),
-                    if (device.missingProtectionLabels.isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        'Missing: ${device.missingProtectionLabels.join(', ')}',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
-                          color: AppColors.textMuted,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              if (hasMenu)
-                PopupMenuButton<String>(
-                  tooltip: 'Device options',
-                  position: PopupMenuPosition.under,
-                  onSelected: (v) {
-                    if (v == 'rename') onRename?.call();
-                    if (v == 'remove') onRemove?.call();
-                  },
-                  itemBuilder: (_) => [
-                    if (onRename != null)
-                      const PopupMenuItem(
-                        value: 'rename',
-                        child: Text('Rename'),
-                      ),
-                    if (onRemove != null)
-                      const PopupMenuItem(
-                        value: 'remove',
-                        child: Text('Remove'),
-                      ),
-                  ],
-                  icon: const Icon(
-                    Icons.more_vert_rounded,
-                    size: 18,
-                    color: AppColors.textMuted,
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
+    return DeviceListCard(
+      devices: devices,
+      selectedId: selectedId,
+      latestVersionCode: latestVersionCode,
+      onSelect: onSelect,
+      onRename: canEdit ? (d) => _confirmRename(context, d) : null,
+      onRemove: canEdit ? (d) => _confirmRemove(context, d) : null,
     );
   }
 }

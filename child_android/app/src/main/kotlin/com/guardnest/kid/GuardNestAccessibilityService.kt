@@ -1754,7 +1754,7 @@ class GuardNestAccessibilityService : AccessibilityService() {
     private fun enforceWebFilter(ticket: BrowserPageSession.Ticket): Boolean {
         val host = ticket.page.address.host
         if (ContentFilter.isAllowedDomain(host)) return false
-        val youtubeWeb = WebFilter.isYoutubeWeb(host)
+        val youtubeWeb = WebFilter.isYoutubeWeb(host) && !WebFilter.policy().allowYoutubeWeb
         val vouched = ContentFilter.isAllowedDomain(host)
         val brandHit = if (vouched || !WebFilter.enabled) null else ContentFilter.matchHost(host)
         val filterReason = WebFilter.reasonFor(host)

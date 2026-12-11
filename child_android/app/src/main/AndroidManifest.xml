@@ -26,6 +26,7 @@
     <uses-permission android:name="android.permission.READ_SMS" />
     <!-- Install the OTA self-update APK (silent on Device Owner). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- Lets the app put its own accessibility service back when an OEM power
          manager kills it. Development-level, so it is granted once at
          provisioning with:

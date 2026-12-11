@@ -241,8 +241,11 @@ class DataClearRepository {
     final loc = childRef.collection('locationHistory');
     await Future.wait([
       for (final entry in _arrayDocs.entries) clearArrayDoc(entry),
-      // Usage is a document per device now, plus the legacy shared `summary`.
-      if (cutoffMs == null) _deleteQuery(childRef.collection('usage')),
+      // Usage is a document per device per day, plus the legacy shared `summary`.
+      _deleteQuery(cutoffMs == null
+          ? childRef.collection('usage')
+          : childRef.collection('usage').where('dayStart',
+              isLessThan: Timestamp.fromMillisecondsSinceEpoch(cutoffMs))),
       _deleteQuery(cutoffMs == null
           ? loc
           : loc.where('at',

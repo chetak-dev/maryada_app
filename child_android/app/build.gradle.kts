@@ -24,9 +24,9 @@ android {
         applicationId = "com.guardnest.kid"
         minSdk = 24
         targetSdk = 35
-        versionCode = 62
+        versionCode = 65
         versionName = "1.0.1"
-        buildConfigField("int", "RELEASE_REVISION", "3")
+        buildConfigField("int", "RELEASE_REVISION", "5")
     }
 
     signingConfigs {

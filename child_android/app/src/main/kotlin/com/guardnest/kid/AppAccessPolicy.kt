@@ -3,11 +3,26 @@ package com.guardnest.kid
 internal data class AppMonitoringState(
     val accessibility: Boolean,
     val notifications: Boolean,
+    val browsers: BrowserAccess = BrowserAccess(),
 )
+
+// Site admin's per-browser choices; browsers not listed follow [blockUnlisted], except Chrome (allowed).
+internal data class BrowserAccess(
+    val blockUnlisted: Boolean = true,
+    val allowed: Set<String> = emptySet(),
+    val blocked: Set<String> = emptySet(),
+) {
+    fun blocks(pkg: String): Boolean = when (pkg) {
+        in blocked -> true
+        in allowed -> false
+        WebFilter.DEFAULT_BROWSER -> false
+        else -> blockUnlisted
+    }
+}
 
 internal enum class AppRestriction(val title: String, val message: String) {
     PARENT("App Blocked", "Hare Krishna, this app is blocked by your parent."),
-    OTHER_BROWSER("Only Chrome is allowed", "Other browsers are blocked. Please use Google Chrome."),
+    OTHER_BROWSER("Browser not allowed", "This browser is blocked on this phone. Please use an allowed browser."),
     ACCESSIBILITY(
         "App temporarily locked",
         "Turn on Maryada App blocking (Accessibility) to use this app. Other apps remain available.",
@@ -26,7 +41,7 @@ internal object AppAccessPolicy {
         state: AppMonitoringState,
     ): AppRestriction? {
         if (pkg.isBlank() || pkg == ownPackage) return null
-        if (Pkgs.isBrowser(pkg) && pkg != WebFilter.DEFAULT_BROWSER) return AppRestriction.OTHER_BROWSER
+        if (Pkgs.isBrowser(pkg) && state.browsers.blocks(pkg)) return AppRestriction.OTHER_BROWSER
         if (pkg in parentBlocked) return AppRestriction.PARENT
         if (Pkgs.isEssentialSystem(pkg)) return null
         val mediaOrChat = Pkgs.isWhatsApp(pkg) || Pkgs.isYoutube(pkg)

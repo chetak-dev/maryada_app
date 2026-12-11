@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data/site_policy_repository.dart';
 import '../models/app_user.dart';
 import 'safe_browsing_alert.dart';
 
@@ -32,6 +33,7 @@ class SafeBrowsingWatch with WidgetsBindingObserver {
   StreamSubscription<User?>? _auth;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _account;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _policy;
+  DocumentSnapshot<Map<String, dynamic>>? _lastPolicy;
   Timer? _timer;
   Future<void> _pending = Future.value();
   String? _uid;
@@ -72,6 +74,7 @@ class SafeBrowsingWatch with WidgetsBindingObserver {
     unawaited(_policy?.cancel());
     _account = null;
     _policy = null;
+    _lastPolicy = null;
     _timer?.cancel();
     _enqueue(() async {
       final previous = await _prefs.getString(_accountKey);
@@ -106,14 +109,18 @@ class SafeBrowsingWatch with WidgetsBindingObserver {
       });
       if (!allowed) return;
       _policy = _policyDoc.snapshots(includeMetadataChanges: true).listen(
-        (snapshot) => _enqueue(() => _sync(uid, token, snapshot: snapshot)),
+        (snapshot) {
+          _lastPolicy = snapshot;
+          _enqueue(() => _sync(uid, token, snapshot: snapshot));
+        },
         onError: (Object _) {
           // Keep the last OFF warning while the policy is unavailable.
         },
       );
       _timer = Timer.periodic(const Duration(minutes: 1), (_) {
         if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-          _enqueue(() => _sync(uid, token));
+          // The same snapshot reads differently once a timed "off" has ended.
+          _enqueue(() => _sync(uid, token, snapshot: _lastPolicy));
         }
       });
     }, onError: (Object _) {});
@@ -125,7 +132,7 @@ class SafeBrowsingWatch with WidgetsBindingObserver {
     if (token != _generation || _eligible != true || _uid != uid) return;
     final state = await _controller.sync(
       uid,
-      enabled: snapshot?.data()?['safeBrowsingEnabled'],
+      enabled: WebPolicy.effectiveSafeBrowsingField(snapshot?.data()),
       policyRevision: _revision(snapshot),
       confirmed: snapshot != null && snapshot.exists &&
           !snapshot.metadata.isFromCache && !snapshot.metadata.hasPendingWrites,
@@ -182,7 +189,7 @@ class SafeBrowsingWatch with WidgetsBindingObserver {
     }
     await _controller.sync(
       active,
-      enabled: policy?.data()?['safeBrowsingEnabled'],
+      enabled: WebPolicy.effectiveSafeBrowsingField(policy?.data()),
       policyRevision: _revision(policy),
       confirmed: policy != null && policy.exists &&
           !policy.metadata.isFromCache && !policy.metadata.hasPendingWrites,

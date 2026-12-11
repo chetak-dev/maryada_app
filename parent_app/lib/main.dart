@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'firebase/firebase_bootstrap.dart';
@@ -7,6 +8,7 @@ import 'services/removal_watch.dart';
 import 'services/safe_browsing_watch.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
+import 'widgets/responsive.dart';
 import 'widgets/safe_browsing_banner.dart';
 
 void main() async {
@@ -14,12 +16,14 @@ void main() async {
   await FirebaseBootstrap.init();
   await ThemeController.instance.load();
   await AppVersion.load();
-  if (FirebaseBootstrap.isReady) await RemovalWatch.start();
+  // Background checks and local notifications exist only in the Android app.
+  final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  if (FirebaseBootstrap.isReady && android) await RemovalWatch.start();
   runApp(const GuardNestApp());
   if (FirebaseBootstrap.isReady) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SafeBrowsingWatch.instance.start();
-      RemovalWatch.watchForeground();
+      if (android) RemovalWatch.watchForeground();
     });
   }
 }
@@ -40,8 +44,10 @@ class GuardNestApp extends StatelessWidget {
           theme: AppTheme.light(),
           darkTheme: AppTheme.dark(),
           themeMode: mode,
-          builder: (context, child) => SafeBrowsingWarningHost(
-            child: child ?? const SizedBox.shrink(),
+          builder: (context, child) => ResponsiveFrame(
+            child: SafeBrowsingWarningHost(
+              child: child ?? const SizedBox.shrink(),
+            ),
           ),
           home: const AuthGate(),
         );

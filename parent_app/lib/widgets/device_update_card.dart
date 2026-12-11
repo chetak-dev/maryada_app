@@ -22,7 +22,7 @@ class DeviceUpdateCard extends StatelessWidget {
       child: ListTile(
         leading: const Icon(Icons.system_update_rounded, color: AppColors.warning),
         title: Text('${device.label}: update pending'),
-        subtitle: Text('$target\n$state. Reminders are scheduled every 6 hours while Maryada can run and show notifications.'),
+        subtitle: Text('$target\n$state. Reminders are scheduled every 2 hours while Maryada can run and show notifications.'),
         isThreeLine: true,
       ),
     );

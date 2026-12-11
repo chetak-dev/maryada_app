@@ -104,15 +104,24 @@ object UpdateReminder {
             } else {
                 Notification.Builder(ctx)
             }
+            val percent = AppUpdater.currentProgress()?.takeIf { it.stage == AppUpdater.Stage.DOWNLOADING }?.percent
             val message = when (target.state) {
-                State.DOWNLOADING -> "Downloading ${target.label}"
+                State.DOWNLOADING -> "Downloading ${target.label}" + (percent?.let { " — $it%" } ?: "")
                 State.INSTALLING -> "Installing ${target.label}"
                 State.ACTION_REQUIRED -> "${target.label} needs your confirmation. Tap to update."
                 State.FAILED -> "${target.label} is still available. Tap to retry the update."
                 State.AVAILABLE -> "${target.label} is available. Tap to update."
             }
+            when (target.state) {
+                State.DOWNLOADING -> builder.setProgress(100, percent ?: 0, percent == null)
+                State.INSTALLING -> builder.setProgress(0, 0, true)
+                else -> Unit
+            }
             builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("App update available")
+                .setContentTitle(
+                    if (target.state == State.DOWNLOADING || target.state == State.INSTALLING) "Updating Maryada"
+                    else "App update available",
+                )
                 .setContentText(message)
                 .setStyle(Notification.BigTextStyle().bigText(message))
                 .setContentIntent(tap)
@@ -207,7 +216,7 @@ object UpdateReminder {
         val now = System.currentTimeMillis()
         val count = prefs.getInt(ATTEMPT_COUNT, 0).coerceIn(0, 3)
         if (automatic && !UpdateReminderPolicy.automaticInstallDue(
-                now, prefs.optionalLong(GLOBAL_ATTEMPT_AT), count, AppUpdater.isDeviceOwner(ctx), current.state,
+                now, prefs.optionalLong(GLOBAL_ATTEMPT_AT), count, current.state,
             )
         ) return null
         val attempt = Attempt(current, UUID.randomUUID().toString(), automatic, prefs.getInt(SESSION_ID, -1))
@@ -262,8 +271,7 @@ object UpdateReminder {
         var dispatch = false
         when (result) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                dispatch = !prefs.getBoolean(CONFIRMATION_DISPATCHED, false) &&
-                    (!prefs.getBoolean(AUTOMATIC, true) || AppUpdater.isDeviceOwner(ctx))
+                dispatch = !prefs.getBoolean(CONFIRMATION_DISPATCHED, false)
                 editor.putString(STATE, State.ACTION_REQUIRED.value).putBoolean(CONFIRMATION_DISPATCHED, true)
             }
             PackageInstaller.STATUS_SUCCESS -> {

@@ -1,5 +1,6 @@
 package com.guardnest.kid
 
+import android.app.KeyguardManager
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.Context
@@ -9,6 +10,7 @@ import android.content.pm.PackageInstaller
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.google.firebase.firestore.FirebaseFirestore
@@ -82,6 +84,20 @@ object AppUpdater {
         false
     }
 
+    private fun userPresent(ctx: Context): Boolean {
+        val power = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguard = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return power?.isInteractive == true && keyguard?.isKeyguardLocked != true
+    }
+
+    // Android 12+ installs silently only when this app installed the current copy itself.
+    private fun canUpdateSilently(ctx: Context): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && try {
+        ctx.packageManager.getInstallSourceInfo(ctx.packageName).installingPackageName == ctx.packageName
+    } catch (error: Exception) {
+        Log.w(TAG, "Cannot read the install source", error)
+        false
+    }
+
     private fun check(ctx: Context, manual: Boolean, onResult: ((CheckResult) -> Unit)?) {
         val app = ctx.applicationContext
         val report: (CheckResult) -> Unit = { result ->
@@ -137,7 +153,8 @@ object AppUpdater {
                             report(CheckResult.UP_TO_DATE)
                             return@addOnSuccessListener
                         }
-                        if (!manual && !isDeviceOwner(app)) {
+                        // A prompt-based install only starts while the child can see it.
+                        if (!manual && !isDeviceOwner(app) && !canUpdateSilently(app) && !userPresent(app)) {
                             checking.set(false)
                             return@addOnSuccessListener
                         }
@@ -155,6 +172,7 @@ object AppUpdater {
                                 }
                                 val apk = downloadApk(app, attempt)
                                 progress = Progress(Stage.INSTALLING, null)
+                                UpdateReminder.sync(app)
                                 installApk(app, apk, attempt)
                             } catch (error: Exception) {
                                 progress = null
@@ -235,6 +253,7 @@ object AppUpdater {
                             val buffer = ByteArray(64 * 1024)
                             var total = 0L
                             var shown = 0
+                            var notifiedAt = 0L
                             while (true) {
                                 ensureAttempt(ctx, attempt, startedAt)
                                 val count = input.read(buffer)
@@ -247,6 +266,12 @@ object AppUpdater {
                                     if (percent != shown) {
                                         shown = percent
                                         progress = Progress(Stage.DOWNLOADING, percent)
+                                        // Android drops notification updates posted faster than a few per second.
+                                        val now = SystemClock.elapsedRealtime()
+                                        if (now - notifiedAt >= 1000L) {
+                                            notifiedAt = now
+                                            UpdateReminder.sync(ctx)
+                                        }
                                     }
                                 }
                             }
@@ -289,15 +314,13 @@ object AppUpdater {
         validateApk(ctx, apk, attempt.target.versionCode)
         requireNewerVersion(ctx, attempt.target.versionCode)
         if (!UpdateReminder.isCurrentAttempt(ctx, attempt)) throw IOException("The update attempt was superseded")
-        val owner = isDeviceOwner(ctx)
-        if (attempt.automatic && !owner) throw IOException("Automatic installation requires device-owner status")
         val installer = ctx.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(ctx.packageName)
             setSize(apk.length())
+            // Android falls back to its confirmation prompt when a silent update isn't allowed.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setRequireUserAction(if (owner) PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
-                    else PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
             }
         }
         val sessionId = installer.createSession(params)
@@ -320,7 +343,7 @@ object AppUpdater {
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
                 val pending = PendingIntent.getBroadcast(ctx, sessionId, intent, flags)
-                if (!UpdateReminder.isCurrentAttempt(ctx, attempt) || (attempt.automatic && !isDeviceOwner(ctx))) {
+                if (!UpdateReminder.isCurrentAttempt(ctx, attempt)) {
                     throw IOException("The update attempt is no longer authorized")
                 }
                 session.commit(pending.intentSender)

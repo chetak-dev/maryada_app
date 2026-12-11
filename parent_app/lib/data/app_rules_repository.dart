@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../models/relaxation.dart';
 import 'db.dart';
 import 'family_repository.dart';
 
@@ -10,13 +11,31 @@ class AppRuleData {
   final bool bankingAllowed;
 
   /// Child scope only: this child may use the app despite a family-wide block.
+  /// False once a timed exception has ended.
   final bool allowed;
+
+  /// When a timed exception ends; null when it stays until turned off.
+  final DateTime? allowedUntil;
   const AppRuleData({
     this.blocked = false,
     this.dailyLimitMinutes = 0,
     this.bankingAllowed = false,
     this.allowed = false,
+    this.allowedUntil,
   });
+
+  factory AppRuleData.fromMap(Map<String, dynamic> m) {
+    final raw = m['allowedUntil'];
+    final until = raw is Timestamp ? raw.toDate() : null;
+    final allowed = m['allowed'] == true && relaxationLive(until);
+    return AppRuleData(
+      blocked: m['blocked'] == true,
+      dailyLimitMinutes: (m['dailyLimitMinutes'] as num?)?.toInt() ?? 0,
+      bankingAllowed: m['bankingAllowed'] == true,
+      allowed: allowed,
+      allowedUntil: allowed ? until : null,
+    );
+  }
 }
 
 /// A real installed app reported by a child device.
@@ -125,14 +144,7 @@ class AppRulesRepository {
   }) async {
     final snap = await _col(familyId, childId).get();
     return {
-      for (final d in snap.docs)
-        d.id: AppRuleData(
-          blocked: d.data()['blocked'] == true,
-          dailyLimitMinutes:
-              (d.data()['dailyLimitMinutes'] as num?)?.toInt() ?? 0,
-          bankingAllowed: d.data()['bankingAllowed'] == true,
-          allowed: d.data()['allowed'] == true,
-        ),
+      for (final d in snap.docs) d.id: AppRuleData.fromMap(d.data()),
     };
   }
 
@@ -147,6 +159,7 @@ class AppRulesRepository {
           .where('allowed', isEqualTo: true)
           .get();
       for (final d in snap.docs) {
+        if (!AppRuleData.fromMap(d.data()).allowed) continue;
         (out[d.id] ??= <String>[]).add(entry.value);
       }
     }
@@ -163,6 +176,7 @@ class AppRulesRepository {
     required int dailyLimitMinutes,
     required bool bankingAllowed,
     bool allowed = false,
+    DateTime? allowedUntil,
     String? childId,
   }) => setRules(
         familyId,
@@ -172,6 +186,7 @@ class AppRulesRepository {
         dailyLimitMinutes: dailyLimitMinutes,
         bankingAllowed: bankingAllowed,
         allowed: allowed,
+        allowedUntil: allowedUntil,
         childId: childId,
       );
 
@@ -185,17 +200,23 @@ class AppRulesRepository {
     required int dailyLimitMinutes,
     required bool bankingAllowed,
     bool allowed = false,
+    DateTime? allowedUntil,
     String? childId,
   }) {
     final col = _col(familyId, childId);
     final batch = col.firestore.batch();
+    final child = childId != null && childId.isNotEmpty;
     for (final pkg in packageNames) {
       batch.set(col.doc(pkg), {
         'appName': appName,
         'blocked': blocked,
         'dailyLimitMinutes': dailyLimitMinutes,
         'bankingAllowed': bankingAllowed,
-        if (childId != null && childId.isNotEmpty) 'allowed': allowed,
+        if (child) 'allowed': allowed,
+        if (child)
+          'allowedUntil': allowed && allowedUntil != null
+              ? Timestamp.fromDate(allowedUntil)
+              : FieldValue.delete(),
       }, SetOptions(merge: true));
     }
     return batch.commit();

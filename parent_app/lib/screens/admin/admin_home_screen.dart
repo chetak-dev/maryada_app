@@ -17,6 +17,7 @@ import '../../widgets/profile_button.dart';
 import '../../widgets/theme_toggle_button.dart';
 import '../../widgets/typed_danger_dialog.dart';
 import '../../data/retention_service.dart';
+import '../../data/site_policy_repository.dart';
 import '../publish_update/publish_update_screen.dart';
 import 'clear_data_screen.dart';
 import 'alert_policy_screen.dart';
@@ -481,12 +482,24 @@ class _AdminToolsPage extends StatelessWidget {
                   screen: const AllowedDomainsScreen(),
                 ),
                 const Divider(height: 1, indent: 56),
-                _tile(
-                  context,
-                  icon: Icons.shield_rounded,
-                  title: 'Browser & filtering',
-                  subtitle: 'Categories, browsers, incognito',
-                  screen: const WebPolicyScreen(),
+                _ExceptionsAwareTile(
+                  child: (count) => ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: AppSpacing.md, vertical: AppSpacing.xs),
+                    leading: Icon(Icons.shield_rounded,
+                        color: count > 0 ? AppColors.warning : AppColors.primary),
+                    title: const Text('Browser & filtering',
+                        style: TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(count > 0
+                        ? '$count exception${count == 1 ? '' : 's'} on · tap to review'
+                        : 'Categories, browsers, incognito',
+                        style: count > 0
+                            ? const TextStyle(color: AppColors.warning, fontWeight: FontWeight.w600)
+                            : null),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: AppColors.textMuted),
+                    onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const WebPolicyScreen())),
+                  ),
                 ),
                 const Divider(height: 1, indent: 56),
                 _tile(
@@ -1364,4 +1377,24 @@ class _EmptyCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Rebuilds [child] with how many risky web settings are on right now.
+class _ExceptionsAwareTile extends StatefulWidget {
+  const _ExceptionsAwareTile({required this.child});
+  final Widget Function(int count) child;
+
+  @override
+  State<_ExceptionsAwareTile> createState() => _ExceptionsAwareTileState();
+}
+
+class _ExceptionsAwareTileState extends State<_ExceptionsAwareTile> {
+  late final _policy = SitePolicyRepository.instance.watchPolicy();
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<WebPolicy>(
+        stream: _policy,
+        builder: (context, snap) =>
+            widget.child(snap.data?.activeRelaxations().length ?? 0),
+      );
 }

@@ -4,11 +4,13 @@ import '../../data/app_rules_repository.dart';
 import '../../data/db.dart';
 import '../../data/family_repository.dart';
 import '../../models/app_rule.dart';
+import '../../models/relaxation.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/access_scope.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/feedback.dart';
 import '../../widgets/read_only_banner.dart';
+import '../../widgets/relax_duration_dialog.dart';
 
 /// Which apps the list is showing.
 enum _AppFilter { all, blocked }
@@ -115,6 +117,11 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
               app.allPackages.where((p) => family[p]?.blocked == true);
           app.allowedForChild = familyBlocked.isNotEmpty &&
               familyBlocked.every((p) => saved[p]?.allowed == true);
+          final ends = [
+            for (final p in familyBlocked)
+              if (saved[p]?.allowedUntil != null) saved[p]!.allowedUntil!,
+          ]..sort();
+          app.allowedUntil = app.allowedForChild && ends.isNotEmpty ? ends.first : null;
           app.exceptions = {
             for (final p in app.allPackages)
               if (saved[p]?.blocked == true) ...?exceptions[p],
@@ -158,6 +165,7 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
         dailyLimitMinutes: app.dailyLimitMinutes,
         bankingAllowed: app.bankingAllowed,
         allowed: app.allowedForChild,
+        allowedUntil: app.allowedUntil,
         childId: widget.childId,
       );
     } catch (e) {
@@ -291,20 +299,31 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
                     itemBuilder: (_, i) => _AppTile(
                       app: list[i],
                       canEdit: _canEdit,
-                      onBlockChanged: (v) {
+                      onBlockChanged: (v) async {
                         if (!_canEdit) return;
                         final app = list[i];
-                        final was = (app.blocked, app.allowedForChild);
+                        DateTime? until;
+                        // Lifting a family-wide block for one child is an exception worth timing.
+                        if (widget.childId != null && app.blockedByFamily && !v) {
+                          final choice = await askRelaxDuration(context,
+                              title: 'Allow ${app.appName} for ${widget.childName ?? 'this child'}?',
+                              message: 'This lifts the family-wide block on this child’s devices only.');
+                          if (choice == null || !mounted) return;
+                          until = choice.until;
+                        }
+                        final was = (app.blocked, app.allowedForChild, app.allowedUntil);
                         setState(() {
                           if (widget.childId == null) {
                             app.blocked = v;
                           } else {
                             app.setBlockedForChild(v);
+                            if (app.allowedForChild) app.allowedUntil = until;
                           }
                         });
                         _persist(app, () {
                           app.blocked = was.$1;
                           app.allowedForChild = was.$2;
+                          app.allowedUntil = was.$3;
                         });
                       },
                     ),
@@ -539,10 +558,12 @@ class _AppTile extends StatelessWidget {
                           icon: Icons.groups_2_rounded,
                         ),
                       if (app.blockedByFamily && app.allowedForChild)
-                        const _Tag(
-                          label: 'Exception',
-                          color: AppColors.success,
-                          icon: Icons.check_circle_outline_rounded,
+                        _Tag(
+                          label: 'Exception · ${relaxationRemaining(app.allowedUntil).toLowerCase()}',
+                          color: app.allowedUntil == null ? AppColors.warning : AppColors.success,
+                          icon: app.allowedUntil == null
+                              ? Icons.all_inclusive_rounded
+                              : Icons.schedule_rounded,
                         ),
                       if (exceptions != null)
                         Text(

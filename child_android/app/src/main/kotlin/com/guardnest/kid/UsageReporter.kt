@@ -5,6 +5,7 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
@@ -198,4 +199,111 @@ object UsageReporter {
                 }
                 AppUsage(pkg, label, (ms / 60000L).toInt())
             }
+
+    // ----- Per-day reports for the parent's App usage screen -----
+
+    /** Android keeps roughly a week of usage events. */
+    private const val BACKFILL_DAYS = 7
+    private const val MAX_APPS_PER_DAY = 60
+
+    /**
+     * Today, plus each finished day after [reportedThrough] (at most a week
+     * back). Time before [clearedAt] is left out, so a parent's wipe is not
+     * undone by re-uploading what the phone still remembers.
+     */
+    internal fun recentDays(
+        ctx: Context,
+        reportedThrough: String?,
+        clearedAt: Long,
+        now: Long = System.currentTimeMillis(),
+    ): List<UsageDay> {
+        if (!hasAccess(ctx)) return emptyList()
+        val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val pm = ctx.packageManager
+        val launchers = launcherPackages(pm)
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val zone = java.util.TimeZone.getDefault().id
+        val out = ArrayList<UsageDay>()
+        for (back in BACKFILL_DAYS downTo 0) {
+            val midnight = Calendar.getInstance().apply {
+                timeInMillis = now
+                add(Calendar.DAY_OF_YEAR, -back)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val date = dateFormat.format(midnight.time)
+            if (back > 0 && reportedThrough != null && date <= reportedThrough) continue
+            val hours = LongArray(25) { h ->
+                (midnight.clone() as Calendar).apply {
+                    if (h == 24) add(Calendar.DAY_OF_YEAR, 1) else set(Calendar.HOUR_OF_DAY, h)
+                }.timeInMillis
+            }
+            val from = maxOf(hours[0], clearedAt)
+            val to = minOf(hours[24], now)
+            if (to <= from) continue
+            out += day(usm, pm, ctx.packageName, launchers, date, zone, hours, from, to)
+        }
+        return out
+    }
+
+    @Suppress("DEPRECATION")
+    private fun day(
+        usm: UsageStatsManager,
+        pm: PackageManager,
+        ownPkg: String,
+        launchers: Set<String>,
+        date: String,
+        zone: String,
+        hours: LongArray,
+        from: Long,
+        to: Long,
+    ): UsageDay {
+        val acc = UsageAccumulator(hours, from, to)
+        try {
+            val events = usm.queryEvents(from - SESSION_LOOKBACK_MS, to)
+            val ev = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(ev)
+                when (ev.eventType) {
+                    UsageEvents.Event.MOVE_TO_FOREGROUND -> ev.packageName?.let { acc.resumed(it, ev.timeStamp) }
+                    UsageEvents.Event.MOVE_TO_BACKGROUND -> ev.packageName?.let { acc.paused(it, ev.timeStamp) }
+                    SCREEN_NON_INTERACTIVE, KEYGUARD_SHOWN, DEVICE_SHUTDOWN -> acc.closeAll(ev.timeStamp)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        acc.closeAll(to)
+        val kept = acc.totals.filter { (pkg, ms) ->
+            ms >= 60_000L && pkg != ownPkg && pkg !in launchers && pm.getLaunchIntentForPackage(pkg) != null
+        }
+        val hourly = LongArray(24)
+        for (pkg in kept.keys) acc.hourly[pkg]?.forEachIndexed { h, ms -> hourly[h] += ms }
+        val apps = kept.entries.sortedByDescending { it.value }.take(MAX_APPS_PER_DAY).map { (pkg, ms) ->
+            val (label, category) = describe(pm, pkg)
+            AppDayUsage(pkg, label, ms, acc.opens[pkg] ?: 0, acc.lastUsed[pkg] ?: 0L, category)
+        }
+        return UsageDay(date, hours[0], zone, kept.values.sum(), hourly.toList(), apps)
+    }
+
+    private fun describe(pm: PackageManager, pkg: String): Pair<String, String> = try {
+        val info = pm.getApplicationInfo(pkg, 0)
+        val category = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            when (info.category) {
+                ApplicationInfo.CATEGORY_GAME -> "games"
+                ApplicationInfo.CATEGORY_AUDIO -> "audio"
+                ApplicationInfo.CATEGORY_VIDEO -> "video"
+                ApplicationInfo.CATEGORY_IMAGE -> "photos"
+                ApplicationInfo.CATEGORY_SOCIAL -> "social"
+                ApplicationInfo.CATEGORY_NEWS -> "news"
+                ApplicationInfo.CATEGORY_MAPS -> "maps"
+                ApplicationInfo.CATEGORY_PRODUCTIVITY -> "productivity"
+                else -> "other"
+            }
+        } else "other"
+        pm.getApplicationLabel(info).toString() to category
+    } catch (_: Exception) {
+        pkg to "other"
+    }
 }

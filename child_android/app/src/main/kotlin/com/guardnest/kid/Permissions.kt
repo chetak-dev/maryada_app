@@ -14,6 +14,7 @@ object Permissions {
     internal fun appMonitoringState(ctx: Context) = AppMonitoringState(
         accessibility = !ChildStore.tempAccess(ctx) && accessibilityOk(ctx),
         notifications = hasNotificationAccess(ctx),
+        browsers = ChildStore.browserAccess(ctx),
     )
 
     fun hasUsageAccess(ctx: Context): Boolean = UsageReporter.hasAccess(ctx)

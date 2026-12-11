@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../data/user_repository.dart';
@@ -107,17 +108,19 @@ class ProfileScreen extends StatelessWidget {
         Card(
           child: Column(
             children: [
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(
-                    horizontal: AppSpacing.md, vertical: AppSpacing.xs),
-                leading: const Icon(Icons.system_update_rounded,
-                    color: AppColors.primary),
-                title: const Text('Check for updates',
-                    style: TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text('Installed ${AppVersion.label}'),
-                onTap: () => ParentUpdate.checkNow(context),
-              ),
-              const Divider(height: 1, indent: 56),
+              if (!kIsWeb) ...[
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.md, vertical: AppSpacing.xs),
+                  leading: const Icon(Icons.system_update_rounded,
+                      color: AppColors.primary),
+                  title: const Text('Check for updates',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text('Installed ${AppVersion.label}'),
+                  onTap: () => ParentUpdate.checkNow(context),
+                ),
+                const Divider(height: 1, indent: 56),
+              ],
               ListTile(
                 contentPadding: const EdgeInsets.symmetric(
                     horizontal: AppSpacing.md, vertical: AppSpacing.xs),

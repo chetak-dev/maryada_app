@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../data/site_policy_repository.dart';
 import '../../data/website_input.dart';
+import '../../models/relaxation.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/empty_state.dart';
 import '../../widgets/feedback.dart';
+import '../../widgets/relax_duration_dialog.dart';
 import '../../widgets/typed_danger_dialog.dart';
 
 /// Site-admin exceptions override website rules for an exact domain and its subdomains.
@@ -17,10 +21,21 @@ class AllowedDomainsScreen extends StatefulWidget {
 
 class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
   final _controller = TextEditingController();
+  late final _sites = SitePolicyRepository.instance.watchTrustedSites();
   bool _saving = false;
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
 
   @override
   void dispose() {
+    _clock?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -33,8 +48,9 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
   static bool _looksLikeDomain(String s) =>
       RegExp(r'^[a-z0-9-]+(\.[a-z0-9-]+)+$').hasMatch(s);
 
-  Future<void> _add(List<String> current) async {
+  Future<void> _add(List<TrustedSite> sites) async {
     final messenger = ScaffoldMessenger.of(context);
+    final current = [for (final s in sites) s.domain];
     final typed = _controller.text
         .split(',')
         .map(_normalise)
@@ -59,10 +75,16 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
       ));
       return;
     }
+    final choice = await askRelaxDuration(context,
+        title: 'Trust ${fresh.length == 1 ? fresh.first : '${fresh.length} sites'}?',
+        message: 'Trusted sites bypass every website check on all child devices, '
+            'including category lists, keywords and DNS checks.',
+        action: 'Trust');
+    if (choice == null || !mounted) return;
     setState(() => _saving = true);
     try {
-      await SitePolicyRepository.instance
-          .setAllowedDomains([...current, ...fresh]..sort());
+      await SitePolicyRepository.instance.setTrustedSites(
+          [...sites, for (final d in fresh) TrustedSite(d, choice.until)]);
       _controller.clear();
       messenger.showSnackBar(SnackBar(
         content: Text(invalid.isEmpty
@@ -78,7 +100,7 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
     }
   }
 
-  Future<void> _remove(String domain, List<String> current) async {
+  Future<void> _remove(String domain, List<TrustedSite> sites) async {
     final messenger = ScaffoldMessenger.of(context);
     final go = await showDialog<bool>(
       context: context,
@@ -95,7 +117,7 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
     if (go != true) return;
     try {
       await SitePolicyRepository.instance
-          .setAllowedDomains([...current]..remove(domain));
+          .setTrustedSites([for (final s in sites) if (s.domain != domain) s]);
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(content: Text('Couldn\u2019t remove it: ${friendlyError(e)}')),
@@ -107,10 +129,10 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Trusted sites')),
-      body: StreamBuilder<List<String>>(
-        stream: SitePolicyRepository.instance.watchAllowedDomains(),
+      body: StreamBuilder<List<TrustedSite>>(
+        stream: _sites,
         builder: (context, snap) {
-          final domains = snap.data ?? const <String>[];
+          final domains = snap.data ?? const <TrustedSite>[];
           return ListView(
             padding: const EdgeInsets.fromLTRB(
                 AppSpacing.md, AppSpacing.md, AppSpacing.md, AppSpacing.xxl),
@@ -171,20 +193,25 @@ class _AllowedDomainsScreenState extends State<AllowedDomainsScreen> {
                   color: AppColors.primary,
                 )
               else
-                for (final d in domains)
+                for (final site in domains)
                   Card(
                     margin: const EdgeInsets.only(bottom: AppSpacing.sm),
                     child: ListTile(
                       leading: const Icon(Icons.language_rounded,
                           color: AppColors.primary),
-                      title: Text(d,
+                      title: Text(site.domain,
                           style: const TextStyle(fontWeight: FontWeight.w600)),
-                      subtitle: const Text('Subdomains included',
-                          style: TextStyle(fontSize: 11.5)),
+                      subtitle: Text(
+                          site.until == null
+                              ? 'Subdomains included'
+                              : 'Subdomains included · ${relaxationRemaining(site.until)}',
+                          style: TextStyle(
+                              fontSize: 11.5,
+                              color: site.until == null ? null : AppColors.warning)),
                       trailing: IconButton(
                         tooltip: 'Remove',
                         icon: const Icon(Icons.close_rounded, size: 18),
-                        onPressed: () => _remove(d, domains),
+                        onPressed: () => _remove(site.domain, domains),
                       ),
                     ),
                   ),

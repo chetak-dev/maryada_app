@@ -16,16 +16,16 @@ class UpdateReminderPolicyTest {
     }
 
     @Test
-    fun `automatic checks respect the persisted three hour boundary`() {
-        assertFalse(UpdateReminderPolicy.autoCheckDue(now + 3 * hour - 1, now))
-        assertTrue(UpdateReminderPolicy.autoCheckDue(now + 3 * hour, now))
+    fun `automatic checks respect the persisted one hour boundary`() {
+        assertFalse(UpdateReminderPolicy.autoCheckDue(now + hour - 1, now))
+        assertTrue(UpdateReminderPolicy.autoCheckDue(now + hour, now))
     }
 
     @Test
     fun `restoring a check timestamp does not start a new rate limit window`() {
         val persisted = now
-        assertFalse(UpdateReminderPolicy.autoCheckDue(now + hour, persisted))
-        assertTrue(UpdateReminderPolicy.autoCheckDue(now + 4 * hour, persisted))
+        assertFalse(UpdateReminderPolicy.autoCheckDue(now + hour / 2, persisted))
+        assertTrue(UpdateReminderPolicy.autoCheckDue(now + 2 * hour, persisted))
     }
 
     @Test
@@ -34,24 +34,24 @@ class UpdateReminderPolicyTest {
     }
 
     @Test
-    fun `reminders cannot alert twice inside six hours`() {
+    fun `reminders cannot alert twice inside two hours`() {
         assertFalse(UpdateReminderPolicy.reminderDue(now, now))
-        assertFalse(UpdateReminderPolicy.reminderDue(now + 6 * hour - 1, now))
-        assertTrue(UpdateReminderPolicy.reminderDue(now + 6 * hour, now))
+        assertFalse(UpdateReminderPolicy.reminderDue(now + 2 * hour - 1, now))
+        assertTrue(UpdateReminderPolicy.reminderDue(now + 2 * hour, now))
     }
 
     @Test
     fun `a restored reminder timestamp prevents a process restart alert`() {
         val persisted = now
         assertFalse(UpdateReminderPolicy.reminderDue(now + hour, persisted))
-        assertTrue(UpdateReminderPolicy.reminderDue(now + 12 * hour, persisted))
+        assertTrue(UpdateReminderPolicy.reminderDue(now + 3 * hour, persisted))
     }
 
     @Test
     fun `backward clock changes do not unlock checks reminders or installs`() {
         assertFalse(UpdateReminderPolicy.autoCheckDue(now - hour, now))
         assertFalse(UpdateReminderPolicy.reminderDue(now - hour, now))
-        assertFalse(UpdateReminderPolicy.automaticInstallDue(now - hour, now, 1, true, State.FAILED))
+        assertFalse(UpdateReminderPolicy.automaticInstallDue(now - hour, now, 1, State.FAILED))
     }
 
     @Test
@@ -96,40 +96,39 @@ class UpdateReminderPolicyTest {
     }
 
     @Test
-    fun `ordinary devices never start background installs`() {
-        for (state in State.values()) {
-            assertFalse(UpdateReminderPolicy.automaticInstallDue(now, null, 0, false, state))
-        }
+    fun `every phone can attempt its first available update`() {
+        assertTrue(UpdateReminderPolicy.automaticInstallDue(now, null, 0, State.AVAILABLE))
     }
 
     @Test
-    fun `a device owner can attempt its first available update`() {
-        assertTrue(UpdateReminderPolicy.automaticInstallDue(now, null, 0, true, State.AVAILABLE))
+    fun `a dismissed install prompt is offered again after the backoff`() {
+        assertTrue(UpdateReminderPolicy.automaticInstallDue(now + 2 * hour, now, 1, State.ACTION_REQUIRED))
+        assertFalse(UpdateReminderPolicy.automaticInstallDue(now + hour, now, 1, State.ACTION_REQUIRED))
     }
 
     @Test
-    fun `device owner attempts back off for six twelve then at most twenty four hours`() {
-        assertEquals(6 * hour, UpdateReminderPolicy.automaticAttemptInterval(1))
-        assertEquals(12 * hour, UpdateReminderPolicy.automaticAttemptInterval(2))
-        assertEquals(24 * hour, UpdateReminderPolicy.automaticAttemptInterval(3))
-        assertEquals(24 * hour, UpdateReminderPolicy.automaticAttemptInterval(Int.MAX_VALUE))
-        assertEquals(6 * hour, UpdateReminderPolicy.automaticAttemptInterval(-1))
+    fun `automatic attempts back off for two four then at most eight hours`() {
+        assertEquals(2 * hour, UpdateReminderPolicy.automaticAttemptInterval(1))
+        assertEquals(4 * hour, UpdateReminderPolicy.automaticAttemptInterval(2))
+        assertEquals(8 * hour, UpdateReminderPolicy.automaticAttemptInterval(3))
+        assertEquals(8 * hour, UpdateReminderPolicy.automaticAttemptInterval(Int.MAX_VALUE))
+        assertEquals(2 * hour, UpdateReminderPolicy.automaticAttemptInterval(-1))
     }
 
     @Test
     fun `persisted install attempts enforce exact retry boundaries`() {
         for (count in 1..4) {
             val interval = UpdateReminderPolicy.automaticAttemptInterval(count)
-            assertFalse(UpdateReminderPolicy.automaticInstallDue(now + interval - 1, now, count, true, State.FAILED))
-            assertTrue(UpdateReminderPolicy.automaticInstallDue(now + interval, now, count, true, State.FAILED))
+            assertFalse(UpdateReminderPolicy.automaticInstallDue(now + interval - 1, now, count, State.FAILED))
+            assertTrue(UpdateReminderPolicy.automaticInstallDue(now + interval, now, count, State.FAILED))
         }
     }
 
     @Test
-    fun `in progress or confirmation required installs are never auto repeated`() {
-        for (state in listOf(State.DOWNLOADING, State.INSTALLING, State.ACTION_REQUIRED)) {
-            assertFalse(UpdateReminderPolicy.automaticInstallDue(now + 72 * hour, now, 1, true, state))
-            assertFalse(UpdateReminderPolicy.automaticInstallDue(now, null, 0, true, state))
+    fun `in progress installs are never auto repeated`() {
+        for (state in listOf(State.DOWNLOADING, State.INSTALLING)) {
+            assertFalse(UpdateReminderPolicy.automaticInstallDue(now + 72 * hour, now, 1, state))
+            assertFalse(UpdateReminderPolicy.automaticInstallDue(now, null, 0, state))
         }
     }
 

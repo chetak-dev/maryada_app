@@ -6,7 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 class AppVersion {
   AppVersion._();
 
-  static const releaseRevision = 3;
+  static const releaseRevision = 5;
 
   /// Display revision is independent of the monotonic package build code.
   static String label = '';

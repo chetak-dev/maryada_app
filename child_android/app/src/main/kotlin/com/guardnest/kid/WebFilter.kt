@@ -33,6 +33,7 @@ object WebFilter {
         val blockOtherBrowsers: Boolean = false,
         val approvedBrowser: String? = null,
         val allowIncognito: Boolean = false,
+        val allowYoutubeWeb: Boolean = false,
     )
 
     @Volatile
@@ -71,6 +72,7 @@ object WebFilter {
         categories: Set<String>,
         approvedBrowser: String? = policy.approvedBrowser,
         allowIncognito: Boolean = policy.allowIncognito,
+        allowYoutubeWeb: Boolean = policy.allowYoutubeWeb,
     ) {
         policy = policy.copy(
             enabled = enabled,
@@ -78,6 +80,7 @@ object WebFilter {
             enabledCategories = categories,
             approvedBrowser = approvedBrowser,
             allowIncognito = allowIncognito,
+            allowYoutubeWeb = allowYoutubeWeb,
         )
     }
 

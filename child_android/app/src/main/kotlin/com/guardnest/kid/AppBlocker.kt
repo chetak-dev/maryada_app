@@ -63,26 +63,14 @@ object AppBlocker {
         }
     }
 
-    fun browserPackages(ctx: Context): Set<String> {
-        val pm = ctx.packageManager
-        val category = pm.queryIntentActivities(
+    // Only Android-declared browsers: document and link apps (e.g. WPS Office) also open web links.
+    fun browserPackages(ctx: Context): Set<String> =
+        ctx.packageManager.queryIntentActivities(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER),
             PackageManager.MATCH_ALL,
-        ).mapNotNull { it.activityInfo?.packageName }.toSet()
-        val web = pm.queryIntentActivities(
-            Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://example.invalid/"))
-                .addCategory(Intent.CATEGORY_BROWSABLE),
-            PackageManager.MATCH_ALL or PackageManager.GET_RESOLVED_FILTER,
-        ).filter { resolved ->
-            resolved.filter?.let { filter ->
-                filter.countDataAuthorities() == 0 &&
-                    (filter.hasDataScheme("http") || filter.hasDataScheme("https"))
-            } == true
-        }.mapNotNull { it.activityInfo?.packageName }
-        return (category + web).filterNotTo(HashSet()) {
+        ).mapNotNull { it.activityInfo?.packageName }.filterNotTo(HashSet()) {
             it == ctx.packageName || Pkgs.isEssentialSystem(it)
         }
-    }
 
     fun releaseTrackedForRemoval(ctx: Context): Boolean {
         val rules = ChildStore.explicitAppRules(ctx)

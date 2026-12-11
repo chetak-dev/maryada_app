@@ -31,6 +31,9 @@ class AppRule {
   /// Child screen: this child is exempt from the family-wide block.
   bool allowedForChild;
 
+  /// When that exception ends; null when it stays until turned off.
+  DateTime? allowedUntil;
+
   /// Family screen: names of children exempt from the family-wide block.
   List<String> exceptions;
 
@@ -46,6 +49,7 @@ class AppRule {
     this.blockedByFamily = false,
     this.bankingByFamily = false,
     this.allowedForChild = false,
+    this.allowedUntil,
     this.exceptions = const [],
   });
 
@@ -94,9 +98,11 @@ class AppRule {
     if (blockedByFamily) {
       allowedForChild = !value;
       if (!value) blocked = false;
+      if (value) allowedUntil = null;
     } else {
       blocked = value;
       allowedForChild = false;
+      allowedUntil = null;
     }
   }
   bool get effectivelyBanking => bankingAllowed || bankingByFamily;

@@ -348,6 +348,7 @@ class DeviceFeature {
   static const webHistory = 'webHistory';
   static const appBlocking = 'appBlocking';
   static const location = 'location';
+  static const usage = 'usage';
 
   /// True when any of a profile's devices can report [feature]. A profile with
   /// no devices supports everything, so an unpaired child still shows the full

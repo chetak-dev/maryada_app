@@ -192,13 +192,6 @@ List<Alert> currentProtectionAlerts(List<Child> kids, {required bool safeBrowsin
             Alert(AlertType.safeBrowsingDisabled,
                 '${device.label} last reported Safe Browsing OFF and has not yet confirmed the enabled policy.',
                 device.lastSeenLabel, childId: child.id, deviceName: device.label),
-      for (final device in child.devices)
-        if (device.updatePending)
-          Alert(AlertType.updatePending,
-              '${device.label} still needs ${device.updateAvailableLabel.isEmpty ? 'build ${device.updateAvailableVersionCode}' : device.updateAvailableLabel}. '
-              'Ask the child to tap the update reminder and approve installation.',
-              device.updatePendingSince == null ? 'pending' : timeAgo(device.updatePendingSince!),
-              childId: child.id, deviceName: device.label),
     ],
 ];
 

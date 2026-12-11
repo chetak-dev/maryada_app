@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -20,7 +21,8 @@ class ParentUpdate {
 
   /// The published build, or null when nothing newer is available.
   static Future<AppUpdateConfig?> available() async {
-    if (!Db.ready) return null;
+    // The web app is always current; the APK download only applies to Android.
+    if (kIsWeb || !Db.ready) return null;
     try {
       final c = await AppUpdateRepository.instance
           .load(AppUpdateRepository.parentDoc);

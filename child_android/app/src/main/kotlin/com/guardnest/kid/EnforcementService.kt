@@ -70,11 +70,17 @@ class EnforcementService : Service() {
     private var explicitAppRules = ExplicitAppRulesSnapshot("", "")
     private var explicitRulesPersisted = false
     private var installedAccessPackages: Set<String> = emptySet()
+    @Volatile private var installedBrowsers: List<Map<String, String>>? = null
     private var monitoringState = AppMonitoringState(accessibility = true, notifications = true)
     private var automaticBlocked: Set<String> = emptySet()
     private var lastAccessCheck = 0L
     private var lastAppliedAutomatic: Set<String>? = null
     private var lastReportedTemporaryAccess: Boolean? = null
+    private var appliedWebPolicy: EffectiveWebPolicy? = null
+    // Per-child app exceptions with an end time (package -> epoch ms).
+    private var childAllowedUntil: Map<String, Long> = emptyMap()
+    // Trusted site -> end time, or null when it stays until removed.
+    private var trustedDomains: Map<String, Long?> = emptyMap()
 
     @Volatile
     private var rule = ScreenTimeRule()
@@ -96,7 +102,11 @@ class EnforcementService : Service() {
                 reportMessages()
                 reportYoutubeHistory()
                 reportAppCalls()
+                reportUsage()
                 restoreTemporaryAccessIfRecovered(this@EnforcementService)
+                applyWebPolicy()
+                applyTrustedDomains()
+                expireChildExceptions()
                 applyMergedAppRules()
                 TempAccessNotice.sync(this@EnforcementService)
                 UpdateReminder.sync(this@EnforcementService)
@@ -115,10 +125,7 @@ class EnforcementService : Service() {
     override fun onCreate() {
         super.onCreate()
         startAsForeground()
-        WebFilter.updatePolicy(
-            enabled = ChildStore.safeBrowsingEnabled(this), blockOtherBrowsers = true,
-            categories = WebFilter.PROTECTIVE_CATEGORIES,
-        )
+        applyWebPolicy()
         explicitAppRules = ChildStore.explicitAppRules(this)
         currentBlocked = explicitAppRules.blocked + explicitAppRules.suspensionCandidates
         BlockedApps.packages = explicitAppRules.blocked
@@ -278,6 +285,9 @@ class EnforcementService : Service() {
                         // again, leaving the feed permanently empty.
                         lastCallDigest = 0
                         lastSmsDigest = 0
+                        // Today's usage is re-sent from the wipe onward.
+                        usageDigests.clear()
+                        lastUsageReport = 0L
                         android.util.Log.i(
                             "Maryada", "history wipe honoured ($clearedAt)")
                     }
@@ -304,6 +314,8 @@ class EnforcementService : Service() {
         lastYoutubeReport = 0L
         lastAppCallReport = 0L
         lastLocationReport = 0L
+        lastUsageReport = 0L
+        usageDigests.clear()
         // A sync is the parent asking to see everything now, so the
         // unchanged-content guards must not hold the last state back.
         lastCallDigest = 0
@@ -318,6 +330,7 @@ class EnforcementService : Service() {
                 reportMessages()
                 reportYoutubeHistory()
                 reportAppCalls()
+                reportUsage()
             } catch (t: Throwable) {
                 Diag.warn(this, "syncNow", t)
             }
@@ -561,6 +574,8 @@ class EnforcementService : Service() {
         // How much of each category list this device actually holds. A list
         // that never downloaded used to look exactly like one that did.
         record["filterLists"] = CategoryFeed.sizes()
+        // Lets the site admin see and choose every browser found across devices.
+        installedBrowsers?.let { record["browsers"] = it }
         CategoryFeed.refreshedAt().values.maxOrNull()?.let {
             record["filterListsAt"] = Date(it)
         }
@@ -1101,7 +1116,9 @@ class EnforcementService : Service() {
         val now = System.currentTimeMillis()
         if (now - lastForegroundQuery < FOREGROUND_QUERY_MS) return lastForeground
         lastForegroundQuery = now
-        val events = usm.queryEvents(now - 3_000, now)
+        // After a restart, look further back so an app that was already open is still found.
+        val since = if (lastForeground == null) now - 60 * 60 * 1000L else now - 3_000
+        val events = usm.queryEvents(since, now)
         val e = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(e)
@@ -1185,6 +1202,69 @@ class EnforcementService : Service() {
     private var lastSmsReport = 0L
     private var lastSmsDigest = 0
     private var smsReadInFlight = false
+
+    private var lastUsageReport = 0L
+    private var usageInFlight = false
+    // date -> digest of what the server last accepted, so an idle phone writes nothing.
+    private val usageDigests = HashMap<String, Int>()
+
+    /**
+     * Per-day app usage for the parent's App usage screen: today every
+     * [USAGE_MS], plus any finished day not yet confirmed (a week on first run).
+     * One document per device per day: `usage/{uid}_{yyyy-MM-dd}`.
+     */
+    private fun reportUsage() {
+        val now = System.currentTimeMillis()
+        if (usageInFlight || now - lastUsageReport < USAGE_MS) return
+        if (!Permissions.hasUsageAccess(this)) return
+        val familyId = ChildStore.familyId(this) ?: return
+        val childId = ChildStore.childId(this) ?: return
+        val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+        lastUsageReport = now
+        usageInFlight = true
+        val reportedThrough = ChildStore.usageReportedThrough(this)
+        val clearedAt = ChildStore.historyClearedAt(this)
+        ioExecutor.execute {
+            val days = try {
+                UsageReporter.recentDays(this, reportedThrough, clearedAt, now)
+            } catch (t: Throwable) {
+                Diag.warn(this, "usageRead", t)
+                null
+            }
+            handler.post {
+                usageInFlight = false
+                if (days != null) publishUsage(familyId, childId, uid, days)
+            }
+        }
+    }
+
+    private fun publishUsage(familyId: String, childId: String, uid: String, days: List<UsageDay>) {
+        val today = days.lastOrNull()?.date
+        val col = FirebaseFirestore.getInstance()
+            .collection("families").document(familyId)
+            .collection("children").document(childId)
+            .collection("usage")
+        for (day in days) {
+            val body = day.toMap()
+            val digest = body.hashCode()
+            if (usageDigests[day.date] == digest) continue
+            col.document("${uid}_${day.date}")
+                .set(body + mapOf(
+                    "deviceUid" to uid,
+                    "platform" to "android",
+                    "dayStart" to Timestamp(Date(day.dayStart)),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ))
+                .addOnSuccessListener {
+                    usageDigests[day.date] = digest
+                    // A finished day never changes again; today keeps updating.
+                    if (day.date != today && day.date > (ChildStore.usageReportedThrough(this) ?: "")) {
+                        ChildStore.setUsageReportedThrough(this, day.date)
+                    }
+                }
+                .addOnFailureListener { Diag.warn(this, "reportUsage", it) }
+        }
+    }
 
     /**
      * Reports the child's recent SMS inbox/sent to the parent (throttled). Needs
@@ -1469,6 +1549,8 @@ class EnforcementService : Service() {
         val installed = AppBlocker.launchableApps(this)
         Pkgs.updateBrowserInventory(AppBlocker.browserPackages(this))
         installedAccessPackages = installed.mapTo(HashSet()) { it.packageName }
+        installedBrowsers = installed.filter { Pkgs.isBrowser(it.packageName) }
+            .map { mapOf("packageName" to it.packageName, "appName" to it.label) }
         syncAppAccess(force = true)
         AppInstallWatch.sync(this, installed)
         val apps = installed.map {
@@ -1547,7 +1629,8 @@ class EnforcementService : Service() {
                     if (ChildStore.familyId(this) != familyId || ChildStore.childId(this) != childId) {
                         return@addSnapshotListener
                     }
-                    val (blocked, allowed) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    val (blocked, allowed, allowedUntil) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    childAllowedUntil = allowedUntil
                     explicitAppRules = explicitAppRules.withChildSnapshot(
                         blocked, !snaps.metadata.isFromCache && !snaps.metadata.hasPendingWrites(),
                         allowed,
@@ -1557,10 +1640,18 @@ class EnforcementService : Service() {
         )
     }
 
+    private data class ExplicitRules(
+        val blocked: Set<String>,
+        val allowed: Set<String>,
+        val allowedUntil: Map<String, Long>,
+    )
+
     // Reject malformed rules instead of treating them as an empty block list.
-    private fun readExplicitRules(snaps: QuerySnapshot): Pair<Set<String>, Set<String>>? {
+    private fun readExplicitRules(snaps: QuerySnapshot): ExplicitRules? {
         val blocked = HashSet<String>()
         val allowed = HashSet<String>()
+        val allowedUntil = HashMap<String, Long>()
+        val now = TrustedClock.now(this)
         for (doc in snaps.documents) {
             for ((field, into) in listOf("blocked" to blocked, "allowed" to allowed)) {
                 val value = doc.get(field)
@@ -1570,8 +1661,28 @@ class EnforcementService : Service() {
                 }
                 if (value == true) into.add(doc.id)
             }
+            if (doc.id !in allowed) continue
+            when (val until = doc.get("allowedUntil")) {
+                null -> Unit
+                is Timestamp -> {
+                    val at = until.toDate().time
+                    if (at <= now) allowed.remove(doc.id) else allowedUntil[doc.id] = at
+                }
+                else -> {
+                    Diag.warn(this, "appRules", IllegalArgumentException("Invalid allowedUntil: ${doc.id}"))
+                    allowed.remove(doc.id)
+                }
+            }
         }
-        return blocked to allowed
+        return ExplicitRules(blocked, allowed, allowedUntil)
+    }
+
+    private fun expireChildExceptions() {
+        val now = TrustedClock.now(this)
+        val expired = childAllowedUntil.filterValues { it <= now }.keys
+        if (expired.isEmpty()) return
+        childAllowedUntil = childAllowedUntil - expired
+        explicitAppRules = explicitAppRules.withoutAllowed(expired)
     }
 
     // Journal exact explicit suspensions before touching Android so retries survive restarts.
@@ -1695,14 +1806,51 @@ class EnforcementService : Service() {
                     }
                     ContentFilter.backendKeywords = words
                     ContentFilter.backendByCategory = byCategory
-                    val allowed = HashSet<String>()
+                    val expires = timestampMap(snap?.get("allowedDomainsExpiresAt"))
+                    val trusted = HashMap<String, Long?>()
                     (snap?.get("allowedDomains") as? List<*>)?.forEach { item ->
-                        (item as? String)?.let { WebAddress.parse(it)?.host?.removePrefix("www.") }
-                            ?.let { allowed.add(it) }
+                        val raw = item as? String ?: return@forEach
+                        val host = WebAddress.parse(raw)?.host?.removePrefix("www.") ?: return@forEach
+                        trusted[host] = expires[raw] ?: expires[host]
                     }
-                    ContentFilter.allowedDomains = allowed
+                    trustedDomains = trusted
+                    applyTrustedDomains()
                 }
         )
+    }
+
+    private fun applyTrustedDomains() {
+        val now = TrustedClock.now(this)
+        val live = trustedDomains.filterValues { it == null || now < it }.keys
+        if (live != ContentFilter.allowedDomains) ContentFilter.allowedDomains = HashSet(live)
+    }
+
+    private fun timestampMap(value: Any?): Map<String, Long> =
+        (value as? Map<*, *>)?.entries?.mapNotNull { (k, v) ->
+            val key = k as? String ?: return@mapNotNull null
+            (v as? Timestamp)?.let { key to it.toDate().time }
+        }?.toMap().orEmpty()
+
+    // Expiries are re-checked every tick, so a timed setting ends even with no new snapshot.
+    private fun applyWebPolicy() {
+        val next = ChildStore.effectiveWebPolicy(this)
+        val previous = appliedWebPolicy
+        if (next == previous) return
+        appliedWebPolicy = next
+        if (previous?.allowIncognito != next.allowIncognito) {
+            DeviceLockdown.setIncognitoAllowed(this, next.allowIncognito)
+        }
+        // One atomic swap, so a decision can never see the new categories alongside the old flag.
+        WebFilter.updatePolicy(
+            enabled = next.safeBrowsingEnabled,
+            blockOtherBrowsers = next.browsers.blockUnlisted,
+            categories = WebFilter.PROTECTIVE_CATEGORIES,
+            allowIncognito = next.allowIncognito,
+            allowYoutubeWeb = next.youtubeInBrowserAllowed,
+        )
+        if (previous == null) return
+        if (previous.browsers != next.browsers) syncAppAccess(force = true)
+        if (previous.safeBrowsingEnabled != next.safeBrowsingEnabled) { lastHeartbeat = 0L; heartbeat() }
     }
 
     /**
@@ -1719,23 +1867,20 @@ class EnforcementService : Service() {
                         Diag.warn(this, "webPolicyListener", e)
                         return@addSnapshotListener
                     }
-                    val enabled = snap?.getBoolean("safeBrowsingEnabled") != false
-                    val allowIncognito = snap?.getBoolean("allowIncognito") == true
-                    DeviceLockdown.setIncognitoAllowed(this, allowIncognito)
+                    // Separate from the older unused `blockOtherBrowsers` field, which may be stored as false.
+                    ChildStore.setWebPolicy(this, RawWebPolicy(
+                        safeBrowsingEnabled = snap?.getBoolean("safeBrowsingEnabled") != false,
+                        otherBrowsersBlocked = snap?.getBoolean("otherBrowsersBlocked") != false,
+                        allowedBrowsers = stringSet(snap?.get("allowedBrowsers")),
+                        blockedBrowsers = stringSet(snap?.get("blockedBrowsers")),
+                        youtubeInBrowserAllowed = snap?.getBoolean("youtubeInBrowserAllowed") == true,
+                        allowIncognito = snap?.getBoolean("allowIncognito") == true,
+                        expiresAt = timestampMap(snap?.get("expiresAt")),
+                    ))
+                    applyWebPolicy()
                     // The protective categories are as permanent as the filter
                     // itself: whatever the policy doc says, they stay blocked.
                     val cats = WebFilter.PROTECTIVE_CATEGORIES
-                    // One atomic swap, so a decision can never see the new
-                    // categories alongside the old safe-browsing flag.
-                    val changed = WebFilter.enabled != enabled
-                    ChildStore.setSafeBrowsingEnabled(this, enabled)
-                    WebFilter.updatePolicy(
-                        enabled = enabled,
-                        blockOtherBrowsers = true,
-                        categories = cats,
-                        allowIncognito = allowIncognito,
-                    )
-                    if (changed) { lastHeartbeat = 0L; heartbeat() }
                     if (cats.isNotEmpty()) {
                         Thread {
                             try {
@@ -1749,6 +1894,9 @@ class EnforcementService : Service() {
                 }
         )
     }
+
+    private fun stringSet(value: Any?): Set<String> =
+        (value as? List<*>)?.filterIsInstance<String>()?.filterTo(HashSet()) { it.isNotBlank() }.orEmpty()
 
     private fun startAsForeground() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -1852,11 +2000,12 @@ class EnforcementService : Service() {
         private const val GEOCODE_RETRY_MS = 1_500L
         private const val WEBHISTORY_MS = 300_000L
         private const val CALLS_MS = 300_000L
+        private const val USAGE_MS = 15 * 60_000L
         private const val SMS_MS = 300_000L
         private const val MESSAGES_MS = 120_000L
         private const val YOUTUBE_MS = 300_000L
         private const val APP_CALLS_MS = 300_000L
-        private const val UPDATE_CHECK_MS = 3 * 60 * 60 * 1000L // 3 hours
+        private const val UPDATE_CHECK_MS = 60 * 60 * 1000L // 1 hour
         /** Tolerance before a chat time is treated as belonging to yesterday. */
         private const val FUTURE_SLACK_MS = 5 * 60 * 1000L
 

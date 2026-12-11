@@ -11,6 +11,7 @@ import 'package:workmanager/workmanager.dart';
 
 import '../firebase_options.dart';
 import '../models/app_user.dart';
+import 'relaxation_reminder.dart';
 import 'safe_browsing_watch.dart';
 
 /// Notifies site admins, and the parents of that child's family, when Maryada
@@ -262,6 +263,11 @@ void _callback() {
         await SafeBrowsingWatch.checkInBackground();
       } catch (_) {
         // One failed check must not suppress the existing removal alerts.
+      }
+      try {
+        await RelaxationReminder.check();
+      } catch (_) {
+        // Same: a failed reminder must not block removal alerts.
       }
       return await RemovalWatch.check();
     } catch (_) {

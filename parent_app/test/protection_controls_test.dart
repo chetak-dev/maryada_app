@@ -115,40 +115,22 @@ void main() {
     });
 
     for (final available in [0, 59, 60, 61]) {
-      test('build $available is pending only when higher than installed 60', () {
+      test('build $available never adds an update alert', () {
         final device = _updateDevice(available: available, state: 'failed');
         final alerts = currentProtectionAlerts([
           _child(devices: [device]),
         ], safeBrowsingEnabled: true);
 
         expect(device.updatePending, available > 60);
-        expect(alerts, hasLength(available > 60 ? 1 : 0));
-        if (alerts.isNotEmpty) {
-          expect(alerts.single.type, AlertType.updatePending);
-          expect(alerts.single.type.color, AppColors.warning);
-          expect(alerts.single.childId, 'child');
-          expect(alerts.single.deviceName, device.label);
-          expect(alerts.single.detail, contains('v1.0.0(61)'));
-          expect(alerts.single.timeAgo, 'pending');
-        }
+        expect(alerts, isEmpty);
       });
     }
 
-    test('installing the target clears only the update warning', () {
+    test('a pending update does not add to the Safe Browsing warning', () {
       final alerts = currentProtectionAlerts([
         _child(devices: [_updateDevice(label: '')]),
       ], safeBrowsingEnabled: false);
-
-      expect(alerts.map((a) => a.type), [
-        AlertType.safeBrowsingDisabled,
-        AlertType.updatePending,
-      ]);
-      expect(alerts.last.detail, contains('build 61'));
-
-      final afterInstall = currentProtectionAlerts([
-        _child(devices: [_updateDevice(installed: 61, state: 'failed')]),
-      ], safeBrowsingEnabled: false);
-      expect(afterInstall.map((a) => a.type), [AlertType.safeBrowsingDisabled]);
+      expect(alerts.map((a) => a.type), [AlertType.safeBrowsingDisabled]);
     });
   });
 
@@ -330,7 +312,7 @@ void main() {
           expect(
             find.text(
               '$target\n${entry.value}. '
-              'Reminders are scheduled every 6 hours while Maryada can run and show notifications.',
+              'Reminders are scheduled every 2 hours while Maryada can run and show notifications.',
             ),
             findsOneWidget,
           );
