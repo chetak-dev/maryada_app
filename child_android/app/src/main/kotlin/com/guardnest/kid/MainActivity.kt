@@ -148,6 +148,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.decorView.setBackgroundColor(cBg)
+        ProtectionMode.load(this)
         // The setup notice is silently dropped without this on Android 13+,
         // and Device Owner (which would pin it on) isn't set up yet.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -200,6 +201,7 @@ class MainActivity : Activity() {
         uiHandler.post(updateWatch)
         attachRemovalWatch()
         maybeRequestLocation()
+        refreshSupportContact()
     }
 
     override fun onPause() {
@@ -328,12 +330,20 @@ class MainActivity : Activity() {
             body.addView(buildSetupGate())
         } else {
             body.addView(buildStatusCard())
-            if (ChildStore.isPaired(this)) {
+            if (ChildStore.isPaired(this) && ProtectionMode.light) {
+                body.addView(gap(dp(14)))
+                body.addView(buildLightProtectionCard())
+            }
+            if (ChildStore.isPaired(this) && !ProtectionMode.light) {
                 body.addView(gap(dp(14)))
                 body.addView(buildBankingHelpCard())
             }
             body.addView(gap(dp(14)))
             body.addView(buildPairingCard())
+        }
+        ChildStore.supportContact(this)?.let { (name, phone) ->
+            body.addView(gap(dp(14)))
+            body.addView(buildContactCard(name, phone))
         }
 
         val scroller = ScrollView(this).apply {
@@ -411,11 +421,8 @@ class MainActivity : Activity() {
         val steps = listOf(
             "Tap the button below - \u201CRequest Temporary Access\u201D.",
             "Confirm \u201CTurn off\u201D. App blocking switches off.",
-            "Chrome, WhatsApp and YouTube stay locked while App blocking is off. " +
-                "Other apps stay available unless a parent block, pause or bedtime applies.",
             "Finish your banking work.",
-            "Come back here and switch \u201CApp blocking\u201D back on.",
-            "The temporary app restrictions are lifted. Parent blocks, pause and bedtime still apply.",
+            "Come back here and turn Accessibility back on.",
         )
         steps.forEachIndexed { i, text ->
             if (i > 0) addView(gap(dp(10)))
@@ -424,6 +431,120 @@ class MainActivity : Activity() {
 
         addView(gap(dp(16)))
         addView(filledButton("Request Temporary Access") { onTemporaryAccess() })
+    }
+
+    private fun buildLightProtectionCard(): View = card().apply {
+        val until = ChildStore.protectionModeUntil(this@MainActivity)
+        val untilText = if (until > 0L) {
+            " until " + java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT,
+            ).format(java.util.Date(until))
+        } else ""
+        addView(TextView(this@MainActivity).apply {
+            text = "\uD83C\uDF3F  Light protection is on"
+            textSize = 16f
+            setTextColor(cInk)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        addView(gap(dp(6)))
+        addView(TextView(this@MainActivity).apply {
+            text = "Your parent switched this phone to Light protection$untilText. No app is blocked; " +
+                "only adult and gambling sites and your parent's block list stay blocked."
+            textSize = 13.5f
+            setTextColor(cMuted)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        addView(gap(dp(12)))
+        if (ProtectionMode.familyDnsOn(this@MainActivity)) {
+            addView(TextView(this@MainActivity).apply {
+                text = "\u2713  Safe DNS is on \u2014 unsafe sites stay blocked."
+                textSize = 14f
+                setTextColor(cAccent)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            return@apply
+        }
+        addView(TextView(this@MainActivity).apply {
+            text = "Turn on Safe DNS so unsafe sites stay blocked:\nSettings \u2192 Network & internet \u2192 " +
+                "Private DNS \u2192 Private DNS provider hostname, then paste:\n${ProtectionMode.FAMILY_DNS_HOST}"
+            textSize = 13.5f
+            setTextColor(cInk)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        addView(gap(dp(14)))
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(filledButton("Copy address") {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Safe DNS", ProtectionMode.FAMILY_DNS_HOST))
+                toast("Copied. Paste it in Private DNS.")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
+            addView(tonalButton("Open settings") {
+                try {
+                    startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+                } catch (_: Exception) {
+                    openContact(Intent(Settings.ACTION_SETTINGS))
+                }
+            }.apply {
+                setPadding(dp(18), dp(15), dp(18), dp(15))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        })
+    }
+
+    private fun buildContactCard(name: String, phone: String): View = card().apply {
+        addView(TextView(this@MainActivity).apply {
+            text = "\uD83D\uDCDE  Need help? Contact admin"
+            textSize = 16f
+            setTextColor(cInk)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        addView(gap(dp(6)))
+        addView(TextView(this@MainActivity).apply {
+            text = "$name \u00B7 $phone\nCall or message for any problem with Maryada or an update."
+            textSize = 13.5f
+            setTextColor(cMuted)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        })
+        addView(gap(dp(14)))
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(filledButton("Call") {
+                openContact(Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(phone))))
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(10), 1))
+            addView(tonalButton("WhatsApp") {
+                val digits = phone.filter { it.isDigit() }
+                openContact(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")))
+            }.apply {
+                setPadding(dp(18), dp(15), dp(18), dp(15))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+        })
+    }
+
+    private fun openContact(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("No app found to open this.")
+        }
+    }
+
+    /** Refreshes the admin's contact details; the card appears once they exist. */
+    private fun refreshSupportContact() {
+        FirebaseFirestore.getInstance().collection("appConfig").document("support").get()
+            .addOnSuccessListener { snap ->
+                if (isFinishing || isDestroyed) return@addOnSuccessListener
+                val before = ChildStore.supportContact(this)
+                ChildStore.setSupportContact(this, snap.getString("name"), snap.getString("phone"))
+                if (ChildStore.supportContact(this) != before) render()
+            }
     }
 
     private fun buildStepRow(number: Int, text: String): View =
@@ -651,106 +772,87 @@ class MainActivity : Activity() {
 
     private fun permissionsComplete(): Boolean = Permissions.allGranted(this)
 
-    private fun buildSetupGate(): View {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private data class SetupPermission(val title: String, val granted: Boolean, val onGrant: () -> Unit)
 
-        col.addView(permissionRow(
-            "\uD83D\uDCCA", "Usage access",
-            hasUsageAccess()
-        ) { grantUsage() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDCDE", "Calls & messages",
-            hasCallLog() && hasSms()
-        ) { grantCallsAndMessages() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDD0B", "Keep protection running",
-            hasBatteryExemption()
-        ) { grantBattery() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDEAB", "App blocking",
-            // A stalled service still shows its switch as on, so a green row
-            // here would tell the child there is nothing to do.
-            Permissions.accessibilityOk(this)
-        ) { grantAccessibility() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDD12", "Lock when paused",
-            hasOverlay()
-        ) { grantOverlay() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDEE1", "Prevent removal",
-            hasDeviceAdmin()
-        ) { grantDeviceAdmin() })
-        col.addView(gap(dp(10)))
-        col.addView(permissionRow(
-            "\uD83D\uDD14", "Notification access",
-            hasNotificationAccess()
-        ) { grantNotificationAccess() })
-
-        col.addView(gap(dp(16)))
-        col.addView(TextView(this).apply {
-            text = "Required items must be on before you can continue."
-            textSize = 12f
-            setTextColor(Color.parseColor("#B45309"))
-            gravity = Gravity.CENTER
-        })
-        col.addView(gap(dp(10)))
-        col.addView(filledButton("Re-check") { render() })
-        return col
-    }
-
-    private fun permissionRow(
-        emoji: String,
-        title: String,
-        granted: Boolean,
-        onGrant: () -> Unit,
-    ): View {
-        val c = card()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+    private fun buildSetupGate(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val steps = buildList {
+            add(SetupPermission("App usage", hasUsageAccess(), ::grantUsage))
+            add(SetupPermission("Communication", hasCallLog() && hasSms(), ::grantCallsAndMessages))
+            add(SetupPermission("Battery exemption", hasBatteryExemption(), ::grantBattery))
+            if (!ProtectionMode.light) {
+                add(SetupPermission("Accessibility", Permissions.accessibilityOk(this@MainActivity), ::grantAccessibility))
+            }
+            add(SetupPermission("Display over other apps", hasOverlay(), ::grantOverlay))
+            add(SetupPermission("Device admin", hasDeviceAdmin(), ::grantDeviceAdmin))
+            add(SetupPermission("Notification access", hasNotificationAccess(), ::grantNotificationAccess))
         }
-        row.addView(TextView(this).apply {
-            text = emoji
-            textSize = 20f
-            gravity = Gravity.CENTER
-            val s = dp(44)
-            layoutParams = LinearLayout.LayoutParams(s, s)
-            background = circle(if (granted) dk("#DCFCE7", "#173a25") else dk("#ECEBFB", "#2A2540"))
-        })
-        val texts = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding(dp(12), 0, dp(8), 0)
-        }
-        texts.addView(TextView(this).apply {
-            text = title
-            textSize = 15f
+        val completed = steps.count { it.granted }
+        addView(TextView(this@MainActivity).apply {
+            text = "Device setup"
+            textSize = 24f
             setTextColor(cInk)
             typeface = Typeface.DEFAULT_BOLD
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         })
-        row.addView(texts)
+        addView(gap(dp(16)))
+        addView(card().apply {
+            background = rounded(cCard, dp(8), dk("#E3E1DC", "#383544"), dp(1))
+            elevation = 0f
+            addView(TextView(this@MainActivity).apply {
+                text = "$completed of ${steps.size} required permissions enabled"
+                textSize = 14f
+                setTextColor(cInk)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            addView(gap(dp(8)))
+            addView(ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = steps.size
+                progress = completed
+                progressTintList = ColorStateList.valueOf(cAccent)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            addView(gap(dp(8)))
+            steps.forEach { step ->
+                addView(View(this@MainActivity).apply {
+                    setBackgroundColor(dk("#E3E1DC", "#383544"))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+                addView(permissionRow(step))
+            }
+        })
+        addView(gap(dp(12)))
+        addView(tonalButton("Re-check permissions") { render() }.apply {
+            minimumHeight = dp(48)
+        })
+    }
 
-        if (granted) {
-            row.addView(TextView(this).apply {
+    private fun permissionRow(step: SetupPermission): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(56)
+        setPadding(0, dp(4), 0, dp(4))
+        addView(TextView(this@MainActivity).apply {
+            text = step.title
+            textSize = 15f
+            setTextColor(cInk)
+            setPaddingRelative(0, 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        if (step.granted) {
+            addView(TextView(this@MainActivity).apply {
                 text = "\u2713"
+                contentDescription = "${step.title}: enabled"
                 textSize = 20f
                 setTextColor(cAccent)
-                typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                val s = dp(32)
-                background = circle(dk("#DCFCE7", "#173a25"))
-                layoutParams = LinearLayout.LayoutParams(s, s)
+                minimumWidth = dp(48)
             })
         } else {
-            row.addView(tonalButton("Enable") { onGrant() })
+            addView(tonalButton("Enable", step.onGrant).apply {
+                contentDescription = "Enable ${step.title}"
+                minimumHeight = dp(48)
+            })
         }
-        c.addView(row)
-        return c
     }
 
     /** Requests call log and SMS together in a single system prompt. */
@@ -885,35 +987,35 @@ class MainActivity : Activity() {
 
     private fun buildStatusCard(): View {
         statusCard = card()
-        // The headline card on the screen: a tinted, outlined panel rather than
-        // a plain white one, so "Protected" reads at a glance.
-        statusCard.setPadding(dp(20), dp(22), dp(20), dp(22))
-        statusCard.elevation = dp(6).toFloat()
+        statusCard.setPadding(dp(18), dp(16), dp(18), dp(16))
+        statusCard.elevation = 0f
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         statusBadge = TextView(this).apply {
-            text = "•"
-            textSize = 28f
+            text = "\u2022"
+            textSize = 22f
             gravity = Gravity.CENTER
-            val s = dp(64)
-            layoutParams = LinearLayout.LayoutParams(s, s)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
             background = circle(dk("#ECEBFB", "#2A2540"))
             setTextColor(cPrimary)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         row.addView(statusBadge)
 
         val texts = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPaddingRelative(dp(12), 0, 0, 0)
         }
         statusTitle = TextView(this).apply {
             text = "Checking status…"
-            textSize = 23f
+            textSize = 21f
             setTextColor(cInk)
             typeface = Typeface.DEFAULT_BOLD
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         }
         statusSubtitle = TextView(this).apply {
             text = ""
@@ -1339,6 +1441,10 @@ class MainActivity : Activity() {
         val familyLine = "Connected to your family."
 
         when {
+            paired && ProtectionMode.light -> setStatus(
+                "\u2713", cAccent, dk("#DCFCE7", "#173a25"),
+                "Light protection", familyLine
+            )
             paired && owner -> setStatus(
                 "\u2713", cAccent, dk("#DCFCE7", "#173a25"),
                 "Protected", familyLine
@@ -1360,14 +1466,10 @@ class MainActivity : Activity() {
     private fun setStatus(badge: String, tint: Int, bg: Int, title: String, sub: String) {
         statusBadge.text = badge
         statusBadge.setTextColor(tint)
-        // Card-coloured, not [bg] — the card itself is tinted now, so a badge
-        // in the same shade would disappear into it.
-        statusBadge.background = circle(cCard)
+        statusBadge.background = circle(bg)
         statusTitle.text = title
         statusSubtitle.text = sub
-        // Tint the whole card in the status colour, so the state is readable
-        // before any of the words are.
-        statusCard.background = rounded(bg, dp(20), tint, dp(2))
+        statusCard.background = rounded(cCard, dp(8), dk("#E3E1DC", "#383544"), dp(1))
     }
 
     /**

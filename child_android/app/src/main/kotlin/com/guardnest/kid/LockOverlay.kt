@@ -58,10 +58,11 @@ object LockOverlay {
         subtitle: String,
         detail: String = "",
         emergency: Boolean = false,
+        update: Boolean = false,
     ) {
         if (!canShow(ctx)) return
         if (System.currentTimeMillis() < suppressUntil) return
-        val key = "$title\u0000$subtitle\u0000$detail"
+        val key = "$title\u0000$subtitle\u0000$detail\u0000$update"
         if (view != null) {
             // Same lock screen already up — keep it. If the message changed
             // (e.g. pause → bedtime, or a different blocked app), rebuild it.
@@ -87,7 +88,7 @@ object LockOverlay {
         )
         params.gravity = Gravity.CENTER
 
-        val v = buildView(ctx, title, subtitle, detail)
+        val v = buildView(ctx, title, subtitle, detail, update)
         // Swallow all touches so nothing beneath can be interacted with.
         v.setOnTouchListener { _, _ -> true }
         try {
@@ -121,6 +122,7 @@ object LockOverlay {
         title: String,
         subtitle: String,
         detail: String,
+        update: Boolean,
     ): View {
         val density = ctx.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
@@ -180,7 +182,7 @@ object LockOverlay {
             })
         }
         content.addView(TextView(ctx).apply {
-            text = "Go home"
+            text = if (update) "Update now" else "Go home"
             setTextColor(Color.parseColor("#4C1D95"))
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
@@ -197,7 +199,7 @@ object LockOverlay {
             ).apply { topMargin = dp(34) }
             // The overlay swallows touches, so the button needs its own listener
             // ahead of that — set on the child, which is hit first.
-            setOnClickListener { goHome(ctx) }
+            setOnClickListener { if (update) openUpdate(ctx) else goHome(ctx) }
         })
 
         root.addView(content)
@@ -216,6 +218,16 @@ object LockOverlay {
             }
         })
         return root
+    }
+
+    /** The update screen's only way forward: Maryada's own download and install. */
+    private fun openUpdate(ctx: Context) {
+        suppressUntil = System.currentTimeMillis() + GO_HOME_GRACE_MS
+        hide(ctx, force = true)
+        try {
+            ctx.startActivity(UpdateReminder.updateIntent(ctx))
+        } catch (_: Exception) {
+        }
     }
 
     /** The home screen is the one place the lock screen lets the child go. */

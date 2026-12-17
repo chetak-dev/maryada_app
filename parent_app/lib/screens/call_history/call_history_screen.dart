@@ -294,8 +294,17 @@ class CallHistoryRow extends StatelessWidget {
               children: [
                 CallRowIdentity(name: call.name, number: call.number),
                 const SizedBox(height: 2),
-                Text(subtitle,
-                    style: TextStyle(color: v.color, fontSize: 12)),
+                Text.rich(
+                  TextSpan(children: [
+                    TextSpan(text: subtitle),
+                    if (call.deletedOnPhone)
+                      const TextSpan(
+                        text: '  ·  Deleted on phone',
+                        style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w700),
+                      ),
+                  ]),
+                  style: TextStyle(color: v.color, fontSize: 12),
+                ),
               ],
             ),
           ),

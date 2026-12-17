@@ -50,6 +50,11 @@ object ChildStore {
     // The last server-side history wipe this device has honoured locally.
     private const val KEY_HISTORY_CLEARED = "historyClearedAt"
     private const val KEY_USAGE_REPORTED_THROUGH = "usageReportedThrough"
+    private const val KEY_SUPPORT_NAME = "supportName"
+    private const val KEY_SUPPORT_PHONE = "supportPhone"
+    private const val KEY_PROTECTION_MODE = "protectionMode"
+    private const val KEY_PROTECTION_UNTIL = "protectionModeUntil"
+    private const val KEY_FAMILY_DNS_SET = "familyDnsSetByUs"
 
     // The name the parent gave this device when generating the pairing code.
     private const val KEY_DEVICE_NAME = "deviceName"
@@ -142,6 +147,36 @@ object ChildStore {
 
     fun setUsageReportedThrough(ctx: Context, date: String) {
         prefs(ctx).edit().putString(KEY_USAGE_REPORTED_THROUGH, date).apply()
+    }
+
+    /** The site admin's support contact (appConfig/support) as name to phone, kept for offline use. */
+    fun supportContact(ctx: Context): Pair<String, String>? {
+        val phone = prefs(ctx).getString(KEY_SUPPORT_PHONE, null)?.takeIf { it.isNotBlank() } ?: return null
+        val name = prefs(ctx).getString(KEY_SUPPORT_NAME, null)?.takeIf { it.isNotBlank() } ?: "Admin"
+        return name to phone
+    }
+
+    fun setSupportContact(ctx: Context, name: String?, phone: String?) {
+        prefs(ctx).edit()
+            .putString(KEY_SUPPORT_NAME, name?.trim())
+            .putString(KEY_SUPPORT_PHONE, phone?.trim())
+            .apply()
+    }
+
+    /** "full" or "light", as set by the parent on the child doc. */
+    fun protectionMode(ctx: Context): String = prefs(ctx).getString(KEY_PROTECTION_MODE, null) ?: "full"
+
+    /** When a timed Light protection ends (epoch ms); 0 = until turned off. */
+    fun protectionModeUntil(ctx: Context): Long = prefs(ctx).getLong(KEY_PROTECTION_UNTIL, 0L)
+
+    fun setProtectionMode(ctx: Context, mode: String, untilMs: Long) {
+        prefs(ctx).edit().putString(KEY_PROTECTION_MODE, mode).putLong(KEY_PROTECTION_UNTIL, untilMs).apply()
+    }
+
+    fun familyDnsSetByUs(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_FAMILY_DNS_SET, false)
+
+    fun setFamilyDnsSetByUs(ctx: Context, set: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_FAMILY_DNS_SET, set).apply()
     }
 
     fun deviceName(ctx: Context): String =

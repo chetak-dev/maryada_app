@@ -71,4 +71,15 @@ object Pkgs {
             isLauncher(pkg) ||
             pkg.contains("dialer") ||
             pkg.contains(".phone")
+
+    /**
+     * Reachable while a mandatory update is pending: Maryada itself, the system
+     * installer and its confirm dialog, Settings ("Install unknown apps"), Play
+     * Protect's scan prompt and the dialer. Not the home screen.
+     */
+    fun allowedDuringUpdate(pkg: String, ownPackage: String): Boolean =
+        pkg == ownPackage ||
+            pkg.contains("packageinstaller") ||
+            pkg == "com.android.vending" ||
+            (isEssentialSystem(pkg) && !isLauncher(pkg))
 }

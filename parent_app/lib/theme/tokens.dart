@@ -9,7 +9,7 @@ class AppColors {
   // Brand — "Royal & Warm": a dignified royal indigo paired with a warm gold.
   static const Color primary = Color(0xFF4338CA); // royal indigo
   static const Color primaryDark = Color(0xFF312E81); // indigo 900
-  static const Color primaryLight = Color(0xFFECEBFB); // soft indigo tint
+  static const Color primaryLight = Color(0xFFE9E8FD); // soft indigo tint
 
   static const Color accent = Color(0xFFCA8A04); // warm gold (premium highlight)
   static const Color accentDark = Color(0xFFA16207);
@@ -21,30 +21,30 @@ class AppColors {
   static const Color danger = Color(0xFFDC2626); // red
   static const Color info = Color(0xFF0891B2); // cyan
 
-  // Light surfaces — warm off-white / cream
-  static const Color background = Color(0xFFFBF9F6);
+  // Light surfaces — cool, airy neutrals
+  static const Color background = Color(0xFFF4F5FA);
   static const Color surface = Color(0xFFFFFFFF);
-  static const Color surfaceMuted = Color(0xFFF4F1EC);
-  static const Color border = Color(0xFFEAE6DF);
+  static const Color surfaceMuted = Color(0xFFEEF0F7);
+  static const Color border = Color(0xFFE2E5EE);
 
   // Dark surfaces — deep royal night
-  static const Color backgroundDark = Color(0xFF141220);
-  static const Color surfaceDark = Color(0xFF1E1B2E);
-  static const Color surfaceMutedDark = Color(0xFF2A2540);
-  static const Color borderDark = Color(0xFF383152);
+  static const Color backgroundDark = Color(0xFF0E0F1C);
+  static const Color surfaceDark = Color(0xFF181A2C);
+  static const Color surfaceMutedDark = Color(0xFF222540);
+  static const Color borderDark = Color(0xFF2E3152);
 
-  // Text — warm neutral (stone)
-  static const Color textPrimary = Color(0xFF1C1917);
-  static const Color textSecondary = Color(0xFF57534E);
-  static const Color textMuted = Color(0xFFA8A29E);
-  static const Color textOnDark = Color(0xFFF5F3F0);
-  static const Color textSecondaryOnDark = Color(0xFFA8A29E);
+  // Text — cool ink
+  static const Color textPrimary = Color(0xFF10132B);
+  static const Color textSecondary = Color(0xFF4A4F6A);
+  static const Color textMuted = Color(0xFF9A9DB3);
+  static const Color textOnDark = Color(0xFFF2F3FA);
+  static const Color textSecondaryOnDark = Color(0xFFA5A8C2);
 
   // Brand gradient (headers, hero, logo mark) — royal indigo -> violet
   static const Gradient brandGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF4338CA), Color(0xFF6D28D9), Color(0xFF7C3AED)],
+    colors: [Color(0xFF4338CA), Color(0xFF6366F1), Color(0xFF8B5CF6)],
   );
 
   /// Avatar fills, picked from a name so one contact keeps the same colour
@@ -161,13 +161,13 @@ class AppShadow {
 
   static const List<BoxShadow> card = [
     BoxShadow(
-      color: Color(0x0F1C1917),
-      blurRadius: 18,
-      offset: Offset(0, 6),
+      color: Color(0x0D10132B),
+      blurRadius: 16,
+      offset: Offset(0, 4),
     ),
     BoxShadow(
-      color: Color(0x0A1C1917),
-      blurRadius: 3,
+      color: Color(0x0810132B),
+      blurRadius: 2,
       offset: Offset(0, 1),
     ),
   ];

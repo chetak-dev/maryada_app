@@ -995,6 +995,16 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * Returns true if it acted (the lock screen is covering an app).
      */
     private fun guardScreenTimeLock(pkg: String): Boolean {
+        if (ScreenGuard.updateRequired) {
+            // Transient system windows must not toggle the overlay (flicker).
+            if (pkg == "android" || pkg.contains("systemui")) return false
+            if (Pkgs.allowedDuringUpdate(pkg, packageName)) {
+                LockOverlay.hide(this)
+                return false
+            }
+            LockOverlay.show(this, ScreenGuard.UPDATE_TITLE, ScreenGuard.UPDATE_MESSAGE, update = true)
+            return true
+        }
         if (!ScreenGuard.locked) return false
         // Home screen → the device stays accessible, so drop the lock screen.
         if (Pkgs.isLauncher(pkg)) {
@@ -1020,7 +1030,7 @@ class GuardNestAccessibilityService : AccessibilityService() {
     private fun guardAppAccess(pkg: String): Boolean {
         if (!ChildStore.isPaired(this)) return false
         val reason = AppAccessPolicy.reason(
-            pkg, packageName, BlockedApps.packages, Permissions.appMonitoringState(this),
+            pkg, packageName, BlockedApps.packages, Permissions.appMonitoringState(this), ScreenGuard.overLimitApps,
         ) ?: return false
         if (LockOverlay.canShow(this)) {
             LockOverlay.show(
@@ -1654,6 +1664,11 @@ class GuardNestAccessibilityService : AccessibilityService() {
         val addr = "https://${view.page.address.key}"
         WebHistoryStore.recordVisit(addr)
         WebHistoryStore.recordSearch(addr)
+        // Light protection: only adult/gambling and the parent's block list.
+        if (ProtectionMode.light) {
+            enforceLightWebFilter(ticket)
+            return true
+        }
         if (enforceWebFilter(ticket)) return true
         if (captureYoutube) captureBrowserYoutube(addr)
         scanPageContent(view, ticket)
@@ -1751,6 +1766,24 @@ class GuardNestAccessibilityService : AccessibilityService() {
      *  by the parent's rule, contains a blocked brand keyword (e.g.
      *  parimatch.com, pornhub.com), or is YouTube (always blocked in the browser
      *  — the child should use the YouTube app instead). */
+    private fun enforceLightWebFilter(ticket: BrowserPageSession.Ticket): Boolean {
+        val host = ticket.page.address.host
+        val reason = WebFilter.reasonFor(host) ?: return false
+        if (reason != WebFilter.REASON_BLOCKLIST && reason !in ProtectionMode.LIGHT_CATEGORIES) return false
+        if (!currentPageMatches(ticket)) return false
+        val source = if (reason == WebFilter.REASON_BLOCKLIST) "Parent's block list" else "Category list: $reason"
+        showBlockPage(host, "Hare Krishna, this website may not be safe for you", source = source)
+        val category = if (reason == WebFilter.REASON_BLOCKLIST) WebFilter.categoryHint(host) ?: reason else reason
+        WebHistoryStore.recordBlocked(host, category)
+        AlertLog.log(
+            this, "blockedWebsite",
+            "Blocked $host ($source)",
+            throttleKey = "site:$host",
+            category = category,
+        )
+        return true
+    }
+
     private fun enforceWebFilter(ticket: BrowserPageSession.Ticket): Boolean {
         val host = ticket.page.address.host
         if (ContentFilter.isAllowedDomain(host)) return false
@@ -1942,7 +1975,7 @@ class GuardNestAccessibilityService : AccessibilityService() {
      * (API 30+), so there's no MediaProjection consent / cast icon.
      */
     private fun guardBrowserImageNow(): Boolean {
-        if (!WebFilter.enabled) return false
+        if (!WebFilter.enabled || ProtectionMode.light) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         val view = readCurrentBrowserView()
         val ticket = browserSession.observe(view?.page)

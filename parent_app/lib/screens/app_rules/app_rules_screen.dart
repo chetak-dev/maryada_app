@@ -15,6 +15,12 @@ import '../../widgets/relax_duration_dialog.dart';
 /// Which apps the list is showing.
 enum _AppFilter { all, blocked }
 
+String formatLimit(int m) => m % 60 == 0
+    ? '${m ~/ 60} h'
+    : m > 60
+        ? '${m ~/ 60} h ${m % 60} min'
+        : '$m min';
+
 /// App rules editor: search installed apps, block them, or set a per-app daily
 /// limit. Persists to Firestore when [familyId] is set and connected.
 class AppRulesScreen extends StatefulWidget {
@@ -175,6 +181,30 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
     }
   }
 
+  Future<void> _pickLimit(AppRule app) async {
+    if (!_canEdit) return;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text('Daily limit for ${app.appName}'),
+        children: [
+          for (final m in const [0, 15, 30, 45, 60, 90, 120, 180])
+            ListTile(
+              title: Text(m == 0 ? 'No limit' : '${formatLimit(m)} a day'),
+              trailing: m == app.dailyLimitMinutes
+                  ? const Icon(Icons.check_rounded, color: AppColors.primary)
+                  : null,
+              onTap: () => Navigator.pop(ctx, m),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || picked == app.dailyLimitMinutes || !mounted) return;
+    final was = app.dailyLimitMinutes;
+    setState(() => app.dailyLimitMinutes = picked);
+    _persist(app, () => app.dailyLimitMinutes = was);
+  }
+
   List<AppRule> get _filtered {
     final q = _query.trim().toLowerCase();
     return _apps.where((a) {
@@ -299,6 +329,7 @@ class _AppRulesScreenState extends State<AppRulesScreen> {
                     itemBuilder: (_, i) => _AppTile(
                       app: list[i],
                       canEdit: _canEdit,
+                      onLimit: () => _pickLimit(list[i]),
                       onBlockChanged: (v) async {
                         if (!_canEdit) return;
                         final app = list[i];
@@ -468,11 +499,13 @@ class _AppTile extends StatelessWidget {
   const _AppTile({
     required this.app,
     required this.canEdit,
+    required this.onLimit,
     required this.onBlockChanged,
   });
 
   final AppRule app;
   final bool canEdit;
+  final VoidCallback onLimit;
   final ValueChanged<bool> onBlockChanged;
 
   @override
@@ -542,7 +575,8 @@ class _AppTile extends StatelessWidget {
                     ),
                   ),
                 if (owners != null || app.effectivelyBlocked ||
-                    app.blockedByFamily || exceptions != null) ...[
+                    app.blockedByFamily || exceptions != null ||
+                    app.dailyLimitMinutes > 0) ...[
                   const SizedBox(height: 5),
                   Wrap(
                     spacing: 6,
@@ -551,6 +585,12 @@ class _AppTile extends StatelessWidget {
                     children: [
                       if (app.effectivelyBlocked)
                         const _Tag(label: 'Blocked', color: AppColors.danger),
+                      if (!app.effectivelyBlocked && app.dailyLimitMinutes > 0)
+                        _Tag(
+                          label: '${formatLimit(app.dailyLimitMinutes)}/day',
+                          color: AppColors.warning,
+                          icon: Icons.hourglass_bottom_rounded,
+                        ),
                       if (app.blockedByFamily)
                         const _Tag(
                           label: 'All children',
@@ -588,6 +628,17 @@ class _AppTile extends StatelessWidget {
               ],
             ),
           ),
+          if (!app.effectivelyBlocked)
+            IconButton(
+              tooltip: 'Daily limit',
+              onPressed: canEdit ? onLimit : null,
+              icon: Icon(
+                Icons.hourglass_bottom_rounded,
+                color: app.dailyLimitMinutes > 0
+                    ? AppColors.warning
+                    : AppColors.textMuted,
+              ),
+            ),
           Switch(
             value: app.effectivelyBlocked,
             onChanged: canEdit ? onBlockChanged : null,

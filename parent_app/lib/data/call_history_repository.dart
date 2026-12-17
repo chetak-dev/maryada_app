@@ -51,12 +51,16 @@ class CallRecord {
   final DateTime? at;
   final Duration duration;
 
+  /// The child deleted this call from the phone after it was reported.
+  final bool deletedOnPhone;
+
   const CallRecord({
     required this.number,
     this.name,
     required this.kind,
     this.at,
     this.duration = Duration.zero,
+    this.deletedOnPhone = false,
   });
 
   String get display => (name != null && name!.isNotEmpty) ? name! : number;
@@ -82,6 +86,7 @@ class CallHistoryRepository {
         kind: CallKindInfo.fromAndroidType((m['type'] as num?)?.toInt() ?? 0),
         at: Db.millis(m['at']),
         duration: Duration(seconds: (m['duration'] as num?)?.toInt() ?? 0),
+        deletedOnPhone: m['deletedOnPhone'] == true,
       ),
     );
   }

@@ -25,11 +25,15 @@ class SmsMessage {
   final SmsDirection direction;
   final DateTime? at;
 
+  /// The child deleted this message from the phone after it was reported.
+  final bool deletedOnPhone;
+
   const SmsMessage({
     required this.address,
     required this.body,
     required this.direction,
     this.at,
+    this.deletedOnPhone = false,
   });
 
   bool get isSent => direction == SmsDirection.sent;
@@ -54,6 +58,7 @@ class SmsHistoryRepository {
         body: (m['body'] ?? '').toString(),
         direction: smsDirectionFromType((m['type'] as num?)?.toInt() ?? 0),
         at: Db.millis(m['at']),
+        deletedOnPhone: m['deletedOnPhone'] == true,
       ),
     );
   }

@@ -23,6 +23,7 @@ internal data class BrowserAccess(
 internal enum class AppRestriction(val title: String, val message: String) {
     PARENT("App Blocked", "Hare Krishna, this app is blocked by your parent."),
     OTHER_BROWSER("Browser not allowed", "This browser is blocked on this phone. Please use an allowed browser."),
+    TIME_LIMIT("Time's up", "You've used today's time for this app. It opens again tomorrow."),
     ACCESSIBILITY(
         "App temporarily locked",
         "Turn on Maryada App blocking (Accessibility) to use this app. Other apps remain available.",
@@ -39,11 +40,13 @@ internal object AppAccessPolicy {
         ownPackage: String,
         parentBlocked: Set<String>,
         state: AppMonitoringState,
+        overLimit: Set<String> = emptySet(),
     ): AppRestriction? {
         if (pkg.isBlank() || pkg == ownPackage) return null
         if (Pkgs.isBrowser(pkg) && state.browsers.blocks(pkg)) return AppRestriction.OTHER_BROWSER
         if (pkg in parentBlocked) return AppRestriction.PARENT
         if (Pkgs.isEssentialSystem(pkg)) return null
+        if (pkg in overLimit) return AppRestriction.TIME_LIMIT
         val mediaOrChat = Pkgs.isWhatsApp(pkg) || Pkgs.isYoutube(pkg)
         if (!state.accessibility && (Pkgs.isBrowser(pkg) || mediaOrChat)) return AppRestriction.ACCESSIBILITY
         if (!state.notifications && mediaOrChat) return AppRestriction.NOTIFICATIONS

@@ -60,6 +60,12 @@ class Device {
   final String updateState;
   final DateTime? updatePendingSince;
 
+  /// The mode the device says it is running ('light' or 'full').
+  final bool lightProtection;
+
+  /// Whether a family-filter Private DNS is set; null when unreported.
+  final bool? familyDns;
+
   const Device({
     required this.id,
     required this.deviceModel,
@@ -87,6 +93,8 @@ class Device {
     this.updateAvailableLabel = '',
     this.updateState = '',
     this.updatePendingSince,
+    this.lightProtection = false,
+    this.familyDns,
   });
 
   /// The always-on categories whose domain list this device has NOT loaded.
@@ -157,8 +165,13 @@ class Device {
   /// us, since an uninstalled app cannot report its own removal.
   bool get likelyRemoved => removalUnlocked && isSilent;
 
-  List<String> get offProtections =>
-      protections.entries.where((e) => !e.value).map((e) => e.key).toList();
+  List<String> get offProtections => protections.entries
+      .where((e) => !e.value)
+      // App blocking is optional in Light protection.
+      .where((e) => !lightProtection ||
+          (e.key != 'accessibility' && e.key != 'monitoring'))
+      .map((e) => e.key)
+      .toList();
 
   /// The missing protections in words a parent can act on. "Permission
   /// missing" alone left them opening every screen to find out which.
@@ -166,6 +179,7 @@ class Device {
         for (final key in offProtections) _protectionLabels[key] ?? key,
         if (safeBrowsingEnabled == false && protections['safeBrowsing'] != false)
           _protectionLabels['safeBrowsing']!,
+        if (lightProtection && familyDns == false) 'Safe DNS (Private DNS)',
       ];
 
   static const _protectionLabels = <String, String>{
@@ -187,9 +201,8 @@ class Device {
   bool get allProtectionsOk =>
       !temporaryAccessActive &&
       safeBrowsingEnabled != false &&
-      (protections.isEmpty
-          ? permissionsOk
-          : protections.values.every((granted) => granted));
+      !(lightProtection && familyDns == false) &&
+      (protections.isEmpty ? permissionsOk : offProtections.isEmpty);
 
   /// The platform's own mark, so a phone, iPad and laptop are told apart at a
   /// glance rather than by reading the model name.
@@ -229,6 +242,7 @@ class Device {
     if (temporaryAccessActive) return 'Monitoring paused';
     if (!allProtectionsOk) return 'Permission missing';
     if (isSilent) return 'Not reporting';
+    if (lightProtection) return 'Light protection';
     return 'Protected';
   }
 
@@ -329,6 +343,8 @@ class Device {
           updatePendingSince: m['updatePendingSince'] is num
             ? DateTime.fromMillisecondsSinceEpoch((m['updatePendingSince'] as num).toInt())
             : (m['updatePendingSince'] as Timestamp?)?.toDate(),
+      lightProtection: m['activeProtectionMode'] == 'light',
+      familyDns: m['familyDns'] is bool ? m['familyDns'] as bool : null,
     );
   }
 

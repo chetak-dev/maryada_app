@@ -343,7 +343,7 @@ class _SmsThreadScreen extends StatelessWidget {
         padding: EdgeInsets.only(top: 1, bottom: startsRun ? 2 : 1),
         child: ChatBubble(
           text: m.body,
-          time: _timeOnly(m.at),
+          time: m.deletedOnPhone ? 'Deleted on phone · ${_timeOnly(m.at)}' : _timeOnly(m.at),
           outgoing: m.isSent,
           withTail: startsRun,
         ),

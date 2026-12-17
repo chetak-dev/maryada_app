@@ -11,7 +11,9 @@ import android.provider.Settings
 // Only apps dependent on missing monitoring permissions receive temporary restrictions.
 object Permissions {
 
-    internal fun appMonitoringState(ctx: Context) = AppMonitoringState(
+    internal fun appMonitoringState(ctx: Context) = if (ProtectionMode.light) {
+        AppMonitoringState(accessibility = true, notifications = true, browsers = BrowserAccess(blockUnlisted = false))
+    } else AppMonitoringState(
         accessibility = !ChildStore.tempAccess(ctx) && accessibilityOk(ctx),
         notifications = hasNotificationAccess(ctx),
         browsers = ChildStore.browserAccess(ctx),
@@ -121,11 +123,11 @@ object Permissions {
         return flat.split(':').any { ComponentName.unflattenFromString(it) == cn }
     }
 
-    /** True only when every required protection is currently granted. */
+    /** True only when every required protection is currently granted (App blocking is optional in Light protection). */
     fun allGranted(ctx: Context): Boolean {
         val value = hasUsageAccess(ctx) && hasCallLog(ctx) && hasSms(ctx) &&
             hasBatteryExemption(ctx) && hasDeviceAdmin(ctx) &&
-            hasOverlay(ctx) && accessibilityOk(ctx) && hasNotificationAccess(ctx)
+            hasOverlay(ctx) && (ProtectionMode.light || accessibilityOk(ctx)) && hasNotificationAccess(ctx)
         cached = value
         cachedAt = SystemClock.elapsedRealtime()
         return value
@@ -138,7 +140,7 @@ object Permissions {
         hasBatteryExemption(ctx),
         hasDeviceAdmin(ctx),
         hasOverlay(ctx),
-        accessibilityOk(ctx),
+        ProtectionMode.light || accessibilityOk(ctx),
         hasNotificationAccess(ctx),
     ).count { !it }
 

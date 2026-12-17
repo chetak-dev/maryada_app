@@ -83,6 +83,12 @@ class Child {
   /// The family tags this profile wears, for grouping the list.
   final List<String> tagIds;
 
+  /// The parent's request: 'full' (default) or 'light'.
+  final String protectionMode;
+
+  /// When a timed Light protection ends; null = until turned off.
+  final DateTime? protectionModeUntil;
+
   const Child({
     required this.id,
     required this.name,
@@ -105,7 +111,15 @@ class Child {
     this.lastErrorAt,
     this.devices = const [],
     this.tagIds = const [],
+    this.protectionMode = 'full',
+    this.protectionModeUntil,
   });
+
+  /// Light protection requested and not yet expired.
+  bool get lightProtection =>
+      protectionMode == 'light' &&
+      (protectionModeUntil == null ||
+          protectionModeUntil!.isAfter(DateTime.now()));
 
   /// A silent device is still worth surfacing, but as "last seen", never as the
   /// headline status — see [ChildStatus].

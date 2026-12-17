@@ -1,8 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import '../../widgets/temporary_access_card.dart';
-import '../../widgets/device_update_card.dart';
 
 import '../../data/app_update_repository.dart';
 import '../../data/db.dart';
@@ -18,16 +16,10 @@ import '../../widgets/dialog_buttons.dart';
 import '../../widgets/feedback.dart';
 import '../../widgets/net_guard.dart';
 import '../../widgets/typed_danger_dialog.dart';
-import '../../widgets/whatsapp_mark.dart';
-import '../activity/activity_screen.dart';
-import '../app_rules/app_rules_screen.dart';
-import '../app_usage/app_usage_screen.dart';
-import '../call_history/call_history_screen.dart';
-import '../chat_history/chat_history_screen.dart';
-import '../location/location_screen.dart';
+import '../../services/auth_service.dart';
+import '../activity/activity_hub_screen.dart';
 import '../pair_device/pair_device_screen.dart';
-import '../sms_history/sms_history_screen.dart';
-import '../youtube_history/youtube_history_screen.dart';
+import '../report/weekly_report_screen.dart';
 import 'device_list_card.dart';
 
 /// Per-child control center: the profile's devices, and the activity and rule
@@ -264,7 +256,8 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
     // truth, and they ride on the profile the switcher already watches.
     final devices = child.devices;
     final faulty = ProfileStatus.faulty(devices);
-    final erroring = devices.where((d) => d.hasRecentError).toList();
+    // A PC cannot report calls or SMS, so the report tiles follow one device at a time.
+    final effectiveDeviceId = _deviceId ?? (devices.isNotEmpty ? devices.first.id : null);
     return Scaffold(
       appBar: AppBar(
         // Once the profile card scrolls away its essentials move up here, so
@@ -339,25 +332,6 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.md),
-                for (final device in devices)
-                  if (device.updatePending) ...[
-                    DeviceUpdateCard(device: device),
-                    const SizedBox(height: AppSpacing.md),
-                  ],
-                for (final device in erroring) ...[
-                  _DeviceIssueCard(device: device),
-                  const SizedBox(height: AppSpacing.md),
-                ],
-                for (final device in devices)
-                  if (device.temporaryAccessActive) ...[
-                    TemporaryAccessCard(device: device),
-                    const SizedBox(height: AppSpacing.md),
-                  ],
-                for (final device in devices)
-                  if (device.missingFilterLists.isNotEmpty) ...[
-                    _FilterListCard(device: device),
-                    const SizedBox(height: AppSpacing.md),
-                  ],
                 // Null-checked rather than `_live` so `familyId` promotes to
                 // non-null for the screens opened below.
                 if (familyId != null && Db.ready) ...[
@@ -395,200 +369,35 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                   ),
                   const SizedBox(height: AppSpacing.lg),
                 ],
-                Text('Manage', style: theme.textTheme.titleMedium),
-                const SizedBox(height: AppSpacing.sm),
-                // A centered Wrap instead of a grid: with an odd tile count
-                // the last tile sits in the middle rather than hanging left.
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final w = (constraints.maxWidth - AppSpacing.sm) / 2;
-                    final h = w / 1.15;
-                    Widget cell(Widget tile) =>
-                        SizedBox(width: w, height: h, child: tile);
-                    // A PC cannot report calls or SMS, so those tiles would
-                    // open a screen that stays empty for good. Devices
-                    // declare what they can report and the tiles follow.
-                    final effectiveDeviceId =
-                        _deviceId ??
-                        (devices.isNotEmpty ? devices.first.id : null);
-                    // With one device selected the tiles describe that device
-                    // rather than the whole profile.
-                    final scope = effectiveDeviceId == null
-                        ? devices
-                        : devices
-                              .where((d) => d.id == effectiveDeviceId)
-                              .toList();
-                    bool has(String feature) =>
-                        DeviceFeature.supportedBy(scope, feature);
-                    final selectedPlatform =
-                        effectiveDeviceId == null || scope.isEmpty
-                        ? null
-                        : scope.first.platform;
-                    return Wrap(
-                      spacing: AppSpacing.sm,
-                      runSpacing: AppSpacing.sm,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        if (has(DeviceFeature.calls))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.call_rounded,
-                              color: AppColors.info,
-                              title: 'Call history',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => CallHistoryScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.sms))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.sms_rounded,
-                              color: AppColors.success,
-                              title: 'Messages',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => SmsHistoryScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.chats))
-                          cell(
-                            _FeatureTile(
-                              mark: const WhatsAppMark(size: 44),
-                              icon: Icons.forum_rounded,
-                              color: WhatsAppMark.brandGreen,
-                              title: 'WhatsApp',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ChatHistoryScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                    platform: selectedPlatform,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.youtube))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.smart_display_rounded,
-                              color: AppColors.danger,
-                              title: 'YouTube',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => YoutubeHistoryScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                    platform: selectedPlatform,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.webHistory))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.public_rounded,
-                              color: AppColors.info,
-                              title: 'Web activity',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ActivityScreen(
-                                    childName: child.name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                    platform: selectedPlatform,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (familyId != null && has(DeviceFeature.usage))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.insights_rounded,
-                              color: AppColors.primary,
-                              title: 'App usage',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => AppUsageScreen(
-                                    childName: child.name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                    deviceLabel: devices.length > 1 && scope.isNotEmpty
-                                        ? scope.first.label
-                                        : null,
-                                    platform: selectedPlatform,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.appBlocking))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.apps_rounded,
-                              color: AppColors.accent,
-                              title: 'App rules',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => AppRulesScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                    deviceId: effectiveDeviceId,
-                                    deviceLabel: scope.isEmpty
-                                        ? null
-                                        : scope.first.label,
-                                    platform: selectedPlatform,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (has(DeviceFeature.location))
-                          cell(
-                            _FeatureTile(
-                              icon: Icons.location_on_rounded,
-                              color: AppColors.warning,
-                              title: 'Location',
-                              onTap: () => Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => LocationScreen(
-                                    childName: _name,
-                                    familyId: familyId,
-                                    childId: child.id,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    );
-                  },
-                ),
-                const SizedBox(height: AppSpacing.xxl),
+                if (familyId != null && Db.ready && child.paired) ...[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text('Reports', style: theme.textTheme.titleMedium),
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          final uid = AuthService.instance.currentUser?.uid;
+                          if (uid == null) return;
+                          Navigator.of(context).push(
+                            MaterialPageRoute(builder: (_) => WeeklyReportScreen(uid: uid)),
+                          );
+                        },
+                        icon: const Icon(Icons.assessment_rounded, size: 18, color: Color(0xFFEA580C)),
+                        label: const Text('Weekly report'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: AppSpacing.sm),
+                  ChildFeedGrid(
+                    child: child,
+                    familyId: familyId,
+                    deviceId: effectiveDeviceId,
+                    includeAppRules: true,
+                  ),
+                  const SizedBox(height: AppSpacing.lg),
+                ],
+                const SizedBox(height: AppSpacing.md),
                 if (canEdit)
                   OutlinedButton.icon(
                     onPressed: () => _confirmDeleteProfile(context),
@@ -973,150 +782,6 @@ class _HeaderPill extends StatelessWidget {
   }
 }
 
-/// A protective category whose domain list never reached the device: the
-/// site-blocking for that category is not happening, whatever the switches say.
-class _FilterListCard extends StatelessWidget {
-  const _FilterListCard({required this.device});
-  final Device device;
-
-  static const _labels = <String, String>{
-    'adult': 'adult sites',
-    'gambling': 'gambling sites',
-    'drugs': 'drug sites',
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final missing =
-        device.missingFilterLists.map((c) => _labels[c] ?? c).join(', ');
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(AppSpacing.md),
-      decoration: BoxDecoration(
-        color: AppColors.warning.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(AppRadius.md),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(
-            Icons.cloud_off_rounded,
-            color: AppColors.warning,
-            size: 20,
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '${device.label} has no block list for $missing',
-                  style: const TextStyle(
-                    color: AppColors.warning,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'The device could not download the list yet, so those sites '
-                  'are only caught by keywords. It retries while online.',
-                  style: TextStyle(
-                    color: AppColors.textSecondaryOf(context),
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DeviceIssueCard extends StatelessWidget {
-  const _DeviceIssueCard({required this.device});
-  final Device device;
-
-  /// The device reports a raw exception string, which is for diagnosing a
-  /// remote device, not something to put in front of a parent.
-  static String _plainEnglish(String raw) {
-    final e = raw.toLowerCase();
-    if (e.contains('permission_denied') || e.contains('permission denied')) {
-      return 'The device was refused access to your family\u2019s settings.';
-    }
-    if (e.contains('unavailable') || e.contains('network')) {
-      return 'The device could not reach the internet.';
-    }
-    if (e.contains('unauthenticated')) {
-      return 'The device signed out and needs to be paired again.';
-    }
-    return 'The device hit an error while syncing.';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final at = device.lastErrorAt;
-    final ago = at == null ? null : DateTime.now().difference(at);
-    final when = ago == null
-        ? ''
-        : (ago.inMinutes < 60
-              ? '${ago.inMinutes} min ago'
-              : '${ago.inHours} h ago');
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(AppSpacing.md),
-      decoration: BoxDecoration(
-        color: AppColors.warning.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(AppRadius.md),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(
-            Icons.report_problem_rounded,
-            color: AppColors.warning,
-            size: 20,
-          ),
-          const SizedBox(width: AppSpacing.sm),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  when.isEmpty
-                      ? '${device.label} reported a problem'
-                      : '${device.label} reported a problem \u00b7 $when',
-                  style: const TextStyle(
-                    color: AppColors.warning,
-                    fontWeight: FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  _plainEnglish(device.lastError ?? ''),
-                  style: TextStyle(
-                    color: AppColors.textSecondaryOf(context),
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                const Text(
-                  'If protection looks wrong, restart the child device or '
-                  're-check its permissions.',
-                  style: TextStyle(color: AppColors.textMuted, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 /// A horizontal strip of the family's children so a parent can move between
 /// them here, instead of going back to the list and picking another.
 class _ChildSwitcher extends StatelessWidget {
@@ -1390,67 +1055,6 @@ class _DeviceList extends StatelessWidget {
       onSelect: onSelect,
       onRename: canEdit ? (d) => _confirmRename(context, d) : null,
       onRemove: canEdit ? (d) => _confirmRemove(context, d) : null,
-    );
-  }
-}
-
-class _FeatureTile extends StatelessWidget {
-  const _FeatureTile({
-    required this.icon,
-    required this.title,
-    required this.color,
-    this.onTap,
-    this.mark,
-  });
-
-  final IconData icon;
-  final String title;
-  final Color color;
-  final VoidCallback? onTap;
-
-  /// Drawn instead of [icon] when the feature has a brand logo.
-  final Widget? mark;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      margin: EdgeInsets.zero,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.lg),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(AppSpacing.sm),
-          child: Column(
-            children: [
-              // A wide icon banner rather than a small badge: at tile size a
-              // 48px square left a hole in the middle of the card.
-              Expanded(
-                child: Container(
-                  width: double.infinity,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.10),
-                    borderRadius: BorderRadius.circular(AppRadius.md),
-                  ),
-                  child: mark ?? Icon(icon, color: color, size: 34),
-                ),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              Text(
-                title,
-                maxLines: 2,
-                textAlign: TextAlign.center,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: 15,
-                ),
-              ),
-              const SizedBox(height: AppSpacing.xs),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

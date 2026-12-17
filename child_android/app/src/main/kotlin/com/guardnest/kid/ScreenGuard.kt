@@ -28,6 +28,20 @@ object ScreenGuard {
     @Volatile var lockTitle = "Paused"
     @Volatile var lockSubtitle = "Your device is paused by your parent."
 
+    /** A published update is waiting: everything but the update path is covered. */
+    @Volatile var updateRequired = false
+
+    /** Today's family screen-time limit is used up (locks like pause). */
+    @Volatile var limitReached = false
+
+    /** Apps whose own daily limit is used up. */
+    @Volatile var overLimitApps: Set<String> = emptySet()
+
+    const val UPDATE_TITLE = "Update required"
+    const val UPDATE_MESSAGE = "A new version of Maryada is ready.\n" +
+        "Tap Update now and install it to keep using your phone.\n" +
+        "Calls stay available."
+
     /** True if [now] (minutes from midnight) is within [start, end), handling
      *  overnight windows like 21:00 -> 07:00. */
     fun isWithinWindow(now: Int, start: Int, end: Int): Boolean {

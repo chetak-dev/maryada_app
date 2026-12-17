@@ -26,14 +26,16 @@ import '../children/children_screen.dart';
 import '../children/new_profile_dialog.dart';
 import '../screen_time/screen_time_screen.dart';
 import '../web_filter/web_filter_screen.dart';
+import 'home_overview.dart';
 
 /// The guardian home: family devices at a glance + family-wide controls.
 /// Uses live Firestore data when connected ([uid] set + [Db.ready]); otherwise
 /// shows demo data so the UI is fully usable without a backend.
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key, this.uid});
+  const DashboardScreen({super.key, this.uid, this.onOpenAlerts});
 
   final String? uid;
+  final VoidCallback? onOpenAlerts;
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
@@ -71,7 +73,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
             const SizedBox(height: AppSpacing.md),
             _FamilyChildren(uid: _live ? uid : null),
             const SizedBox(height: AppSpacing.md),
-            _FamilyControls(uid: _live ? uid : null),
+            if (_live)
+              HomeOverview(uid: uid!, onOpenAlerts: widget.onOpenAlerts)
+            else
+              const FamilyControls(uid: null),
           ],
         ),
       ),
@@ -135,61 +140,52 @@ class _GreetingHeader extends StatelessWidget {
       child: Stack(
         children: [
           Positioned(
-            right: -26,
-            bottom: -38,
+            right: -20,
+            bottom: -30,
             child: Icon(
               Icons.shield_rounded,
-              size: 160,
-              color: Colors.white.withValues(alpha: 0.10),
+              size: 110,
+              color: Colors.white.withValues(alpha: 0.08),
             ),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(
-              AppSpacing.lg,
-              AppSpacing.lg,
-              AppSpacing.lg,
+              AppSpacing.md,
+              AppSpacing.md,
+              AppSpacing.sm,
               AppSpacing.md,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Row(
               children: [
-                Text(
-                  _date.toUpperCase(),
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.75),
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.0,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _date.toUpperCase(),
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.75),
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _greeting,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 21,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.3,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: AppSpacing.sm),
-                Text(
-                  _greeting,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 29,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.5,
-                    height: 1.2,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Made with ❤️ by ISKCON Brahmapur',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.92),
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.lg),
-                Container(
-                  height: 1,
-                  color: Colors.white.withValues(alpha: 0.18),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                _FamilyPulse(uid: uid),
+                SizedBox(width: 150, child: _FamilyPulse(uid: uid)),
               ],
             ),
           ),
@@ -257,7 +253,7 @@ class _PulseRow extends StatelessWidget {
         _PulseDivider(),
         _PulseStat(
           value: devices,
-          label: devices == 1 ? 'Device linked' : 'Devices linked',
+          label: devices == 1 ? 'Device' : 'Devices',
         ),
       ],
     );
@@ -352,13 +348,15 @@ class _ScreenTimeControlTile extends StatelessWidget {
             badge = 'PAUSED';
           } else if (rule.bedtimeEnabled) {
             badge = _bedtimeActiveNow(rule) ? 'BEDTIME' : 'BEDTIME ON';
+          } else if (rule.dailyLimitEnabled) {
+            badge = 'LIMIT ON';
           }
         }
         return _ControlTile(
           icon: Icons.timelapse_rounded,
           color: AppColors.primary,
           title: 'Screen time',
-          subtitle: 'Bedtime & pause',
+          subtitle: 'Pause, limit & bedtime',
           badge: badge,
           onTap: () => _open(context),
         );
@@ -447,15 +445,15 @@ class _WebFilterControlTileState extends State<_WebFilterControlTile> {
 
 /// Family-wide control tiles. Supplies the live familyId (when connected) so
 /// editors can persist; opens in demo mode otherwise.
-class _FamilyControls extends StatefulWidget {
-  const _FamilyControls({required this.uid});
+class FamilyControls extends StatefulWidget {
+  const FamilyControls({super.key, required this.uid});
   final String? uid;
 
   @override
-  State<_FamilyControls> createState() => _FamilyControlsState();
+  State<FamilyControls> createState() => _FamilyControlsState();
 }
 
-class _FamilyControlsState extends State<_FamilyControls> {
+class _FamilyControlsState extends State<FamilyControls> {
   late final Stream<String>? _stream = widget.uid == null
       ? null
       : FamilyRepository.instance.watchMyFamilyId(widget.uid!);

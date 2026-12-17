@@ -128,6 +128,13 @@ class _ScreenTimeScreenState extends State<ScreenTimeScreen> {
                   onChanged: (v) => _update(() => _rule.paused = v),
                 ),
                 const SizedBox(height: AppSpacing.md),
+                _DailyLimitCard(
+                  enabled: _rule.dailyLimitEnabled,
+                  minutes: _rule.dailyLimitMinutes,
+                  onToggle: (v) => _update(() => _rule.dailyLimitEnabled = v),
+                  onMinutes: (m) => _update(() => _rule.dailyLimitMinutes = m),
+                ),
+                const SizedBox(height: AppSpacing.md),
                 _BedtimeCard(
                   enabled: _rule.bedtimeEnabled,
                   startLabel: _toTod(_rule.bedtimeStart).format(context),
@@ -190,6 +197,77 @@ class _PauseCard extends StatelessWidget {
             : 'Instantly lock the device until you turn this off.'),
         value: paused,
         onChanged: onChanged,
+      ),
+    );
+  }
+}
+
+class _DailyLimitCard extends StatelessWidget {
+  const _DailyLimitCard({
+    required this.enabled,
+    required this.minutes,
+    required this.onToggle,
+    required this.onMinutes,
+  });
+
+  final bool enabled;
+  final int minutes;
+  final ValueChanged<bool> onToggle;
+  final ValueChanged<int> onMinutes;
+
+  static const _choices = [30, 60, 90, 120, 180, 240, 300];
+
+  static String label(int m) => m % 60 == 0
+      ? '${m ~/ 60} h'
+      : m > 60
+          ? '${m ~/ 60} h ${m % 60} min'
+          : '$m min';
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Column(
+        children: [
+          SwitchListTile(
+            contentPadding: const EdgeInsets.symmetric(
+                horizontal: AppSpacing.md, vertical: AppSpacing.xs),
+            secondary: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: AppColors.primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(AppRadius.md),
+              ),
+              child: const Icon(Icons.hourglass_bottom_rounded,
+                  color: AppColors.primary),
+            ),
+            title: const Text('Daily screen-time limit',
+                style: TextStyle(fontWeight: FontWeight.w600)),
+            subtitle: Text(enabled
+                ? 'Apps lock after ${label(minutes)} a day. Calls still work.'
+                : 'No limit. Turn on to lock apps after a set time each day.'),
+            value: enabled,
+            onChanged: onToggle,
+          ),
+          if (enabled) ...[
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.all(AppSpacing.md),
+              child: Wrap(
+                spacing: AppSpacing.sm,
+                runSpacing: AppSpacing.sm,
+                children: [
+                  for (final m in {..._choices, minutes}.toList()..sort())
+                    ChoiceChip(
+                      label: Text(label(m)),
+                      selected: m == minutes,
+                      onSelected: (_) => onMinutes(m),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

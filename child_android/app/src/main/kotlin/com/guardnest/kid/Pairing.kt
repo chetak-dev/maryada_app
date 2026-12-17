@@ -10,9 +10,9 @@ import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.tasks.await
 import java.util.Date
 
-/** The family's screen-time rule, read from Firestore and fed to [ScreenGuard]. */
+/** The family's screen-time rule, read from Firestore and fed to [ScreenGuard]. 0 = no daily limit. */
 data class ScreenTimeRule(
-    val dailyLimitMinutes: Int = 120,
+    val dailyLimitMinutes: Int = 0,
     val bedtimeEnabled: Boolean = false,
     val bedtimeStart: Int = 21 * 60,
     val bedtimeEnd: Int = 7 * 60,
@@ -205,11 +205,14 @@ object Pairing {
         if (!doc.exists()) return ScreenTimeRule()
         fun i(k: String, d: Int) = (doc.get(k) as? Number)?.toInt() ?: d
         return ScreenTimeRule(
-            dailyLimitMinutes = i("dailyLimitMinutes", 120),
+            dailyLimitMinutes = explicitDailyLimit(doc.getBoolean("dailyLimitEnabled"), i("dailyLimitMinutes", 0)),
             bedtimeEnabled = doc.getBoolean("bedtimeEnabled") ?: false,
             bedtimeStart = i("bedtimeStart", 21 * 60),
             bedtimeEnd = i("bedtimeEnd", 7 * 60),
             paused = doc.getBoolean("paused") ?: false,
         )
     }
+
+    // Older parent builds always stored 120 without a switch; only an explicit limit counts.
+    fun explicitDailyLimit(enabled: Boolean?, minutes: Int): Int = if (enabled == true) minutes.coerceAtLeast(0) else 0
 }

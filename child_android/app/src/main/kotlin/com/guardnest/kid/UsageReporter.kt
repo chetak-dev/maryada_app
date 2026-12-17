@@ -94,6 +94,15 @@ object UsageReporter {
         return totalMin to toAppUsage(pm, byPkg)
     }
 
+    /** Today's on-screen ms per app that counts against limits (not home, Maryada or calls). */
+    fun todayForLimits(ctx: Context): Map<String, Long>? {
+        if (!hasAccess(ctx)) return null
+        val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val launchers = launcherPackages(ctx.packageManager)
+        return foregroundMsByPackage(usm, startOfTodayMs(), System.currentTimeMillis())
+            .filterKeys { it != ctx.packageName && it !in launchers && !Pkgs.isEssentialSystem(it) }
+    }
+
     // ----- Real foreground-time calculation (from UsageEvents) -----
 
     private fun startOfTodayMs(): Long = Calendar.getInstance().apply {

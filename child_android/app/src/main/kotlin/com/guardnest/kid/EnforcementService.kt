@@ -85,14 +85,19 @@ class EnforcementService : Service() {
     @Volatile
     private var rule = ScreenTimeRule()
 
+    private var foregroundShown = true
+
     private val tick = object : Runnable {
         override fun run() {
+            applyForegroundState()
             // Heartbeat first, and wrap everything so one failing task can never
             // kill the loop (which would make the parent show the child offline).
             try {
                 Pairing.ensureDeviceRegistered(this@EnforcementService)
+                syncProtectionMode()
                 guardAccessibility()
                 heartbeat()
+                checkUsageLimits()
                 enforce()
                 VpnWatch.check(this@EnforcementService)
                 reportLocation()
@@ -112,6 +117,7 @@ class EnforcementService : Service() {
                 UpdateReminder.sync(this@EnforcementService)
                 SetupNotice.sync(this@EnforcementService)
                 checkForUpdate()
+                syncUpdateLock()
             } catch (t: Throwable) {
                 // Never let one failing task kill the loop, but do record it — a
                 // silent failure here used to be invisible on a remote device.
@@ -125,6 +131,7 @@ class EnforcementService : Service() {
     override fun onCreate() {
         super.onCreate()
         startAsForeground()
+        ProtectionMode.load(this)
         applyWebPolicy()
         explicitAppRules = ChildStore.explicitAppRules(this)
         currentBlocked = explicitAppRules.blocked + explicitAppRules.suspensionCandidates
@@ -156,6 +163,7 @@ class EnforcementService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        applyForegroundState()
         handler.post {
             syncAppAccess(force = true)
             guardForeground()
@@ -291,6 +299,14 @@ class EnforcementService : Service() {
                         android.util.Log.i(
                             "Maryada", "history wipe honoured ($clearedAt)")
                     }
+                    if (snap != null && snap.exists()) {
+                        val mode = snap.getString("protectionMode") ?: "full"
+                        val until = snap.getTimestamp("protectionModeUntil")?.toDate()?.time ?: 0L
+                        if (mode != ChildStore.protectionMode(this) || until != ChildStore.protectionModeUntil(this)) {
+                            ChildStore.setProtectionMode(this, mode, until)
+                            syncProtectionMode()
+                        }
+                    }
                     // The parent tapped Sync. Nothing can wake a device that is
                     // asleep, but one that is reachable should report now
                     // instead of at the end of its next throttle window.
@@ -302,6 +318,18 @@ class EnforcementService : Service() {
                     }
                 }
         )
+    }
+
+    // Light protection changes which apps are locked and what the parent sees.
+    private fun syncProtectionMode() {
+        if (!ProtectionMode.sync(this)) return
+        Permissions.invalidateCache()
+        lastLimitCheck = 0L
+        checkUsageLimits()
+        applyMergedAppRules()
+        enforce()
+        lastHeartbeat = 0L
+        heartbeat()
     }
 
     /** Drops every reporting throttle so the next tick sends a full update. */
@@ -346,6 +374,7 @@ class EnforcementService : Service() {
         LockOverlay.hide(this, force = true)
         // The parent removed this device -> allow it to be uninstalled again.
         DeviceLockdown.releaseForRemoval(this)
+        ProtectionMode.restoreDns(this)
         Pairing.unregisterDevice(this)
         WebFilterVpnService.stop(this)
         ChildStore.clear(this)
@@ -367,13 +396,16 @@ class EnforcementService : Service() {
                     if (snap != null && snap.exists()) {
                         fun i(k: String, d: Int) = (snap.get(k) as? Number)?.toInt() ?: d
                         rule = ScreenTimeRule(
-                            dailyLimitMinutes = i("dailyLimitMinutes", 120),
+                            dailyLimitMinutes = Pairing.explicitDailyLimit(
+                                snap.getBoolean("dailyLimitEnabled"), i("dailyLimitMinutes", 0),
+                            ),
                             bedtimeEnabled = snap.getBoolean("bedtimeEnabled") ?: false,
                             bedtimeStart = i("bedtimeStart", 21 * 60),
                             bedtimeEnd = i("bedtimeEnd", 7 * 60),
                             paused = snap.getBoolean("paused") ?: false,
                         )
                         // React immediately when the parent pauses/unpauses.
+                        lastLimitCheck = 0
                         enforce()
                     }
                 }
@@ -430,23 +462,80 @@ class EnforcementService : Service() {
     }
 
     private fun enforce() {
-        val lock = ScreenGuard.shouldLock(
+        val scheduled = !ProtectionMode.light && ScreenGuard.shouldLock(
             rule.paused, rule.bedtimeEnabled, rule.bedtimeStart, rule.bedtimeEnd
         )
+        val lock = scheduled || ScreenGuard.limitReached
         // Pause / bedtime block ALL apps (enforced live by the accessibility
         // service) but leave the phone usable for emergency calls — we no longer
         // freeze the whole device behind a full-screen overlay.
         ScreenGuard.locked = lock
-        ScreenGuard.label = if (rule.paused) "paused" else "resting (bedtime)"
-        ScreenGuard.lockTitle = if (rule.paused) "Paused" else "Bedtime"
-        ScreenGuard.lockSubtitle = if (rule.paused) {
-            "Your device is paused by your parent."
-        } else {
-            "It's rest time \uD83C\uDF19\n" +
+        ScreenGuard.label = when {
+            rule.paused -> "paused"
+            scheduled -> "resting (bedtime)"
+            else -> "out of screen time"
+        }
+        ScreenGuard.lockTitle = when {
+            rule.paused -> "Paused"
+            scheduled -> "Bedtime"
+            else -> "Time's up"
+        }
+        ScreenGuard.lockSubtitle = when {
+            rule.paused -> "Your device is paused by your parent."
+            scheduled -> "It's rest time \uD83C\uDF19\n" +
                 "Bedtime: ${fmtTime(rule.bedtimeStart)} \u2013 ${fmtTime(rule.bedtimeEnd)}\n" +
                 "Ask your parent if you need the phone."
+            else -> "You've used today's ${UsageLimits.describe(rule.dailyLimitMinutes)} of screen time.\n" +
+                "Apps open again tomorrow. Calls still work."
         }
         if (!lock) guardForeground()
+    }
+
+    private var lastLimitCheck = 0L
+    private var limitCheckInFlight = false
+    private var familyAppLimits: Map<String, Int> = emptyMap()
+    private var childAppLimits: Map<String, Int> = emptyMap()
+
+    // Only limits a parent set explicitly; today's use is re-read each minute.
+    private fun checkUsageLimits() {
+        val now = System.currentTimeMillis()
+        if (limitCheckInFlight || now - lastLimitCheck < LIMIT_CHECK_MS) return
+        lastLimitCheck = now
+        val total = rule.dailyLimitMinutes
+        val apps = UsageLimits.merge(familyAppLimits, childAppLimits)
+        if (ProtectionMode.light || (total <= 0 && apps.isEmpty())) {
+            applyLimitVerdict(UsageLimits.NONE)
+            return
+        }
+        limitCheckInFlight = true
+        ioExecutor.execute {
+            val verdict = try {
+                UsageReporter.todayForLimits(this)?.let { UsageLimits.evaluate(total, apps, it) }
+            } catch (t: Throwable) {
+                Diag.warn(this, "usageLimits", t)
+                null
+            }
+            handler.post {
+                limitCheckInFlight = false
+                if (verdict != null) applyLimitVerdict(verdict)
+            }
+        }
+    }
+
+    private fun applyLimitVerdict(verdict: UsageLimits.Verdict) {
+        if (verdict.totalReached == ScreenGuard.limitReached && verdict.overApps == ScreenGuard.overLimitApps) return
+        ScreenGuard.limitReached = verdict.totalReached
+        ScreenGuard.overLimitApps = verdict.overApps
+        enforce()
+        if (ScreenGuard.locked) guardForeground()
+    }
+
+    // Every published update is mandatory; the lock lifts once it is installed.
+    private fun syncUpdateLock() {
+        val required = ChildStore.isPaired(this) && UpdateReminder.mandatoryPending(this)
+        if (required == ScreenGuard.updateRequired) return
+        ScreenGuard.updateRequired = required
+        if (required) guardForeground() else LockOverlay.hide(this, force = true)
     }
 
     private var lastHeartbeat = 0L
@@ -493,6 +582,10 @@ class EnforcementService : Service() {
                 AppAccessPolicy.reason(it, packageName, emptySet(), monitoringState) != AppRestriction.OTHER_BROWSER
             },
             "deviceOwner" to DeviceLockdown.isDeviceOwner(this),
+            // Not "protectionMode": that field is the parent's request on the same doc.
+            "activeProtectionMode" to if (ProtectionMode.light) "light" else "full",
+            "privateDns" to ProtectionMode.privateDnsHost(this),
+            "familyDns" to ProtectionMode.familyDnsOn(this),
             "selectiveLockEnforcementAvailable" to (DeviceLockdown.isDeviceOwner(this) ||
                 (Permissions.hasUsageAccess(this) && Permissions.hasOverlay(this)) ||
                 (Permissions.hasAccessibility(this) && Permissions.accessibilityBound(this))),
@@ -1054,11 +1147,22 @@ class EnforcementService : Service() {
     /** Returns true while it is actively enforcing (so the loop stays fast). */
     private fun guardForeground(): Boolean {
         if (!ChildStore.isPaired(this)) return false
+        if (ScreenGuard.updateRequired) {
+            val axFg = ForegroundApp.packageName
+            val axFresh = System.currentTimeMillis() - ForegroundApp.changedAt < 10_000L
+            val fg = if (axFg.isNotEmpty() && axFresh) axFg else foregroundPackage()
+            if (fg != null && Pkgs.allowedDuringUpdate(fg, packageName)) {
+                LockOverlay.hide(this)
+            } else {
+                LockOverlay.show(this, ScreenGuard.UPDATE_TITLE, ScreenGuard.UPDATE_MESSAGE, update = true)
+            }
+            return true
+        }
         // Pause / bedtime: show the full lock screen with the real schedule. Let
         // emergency calls through by hiding it while a phone/dialer app is up.
-        if (ScreenGuard.shouldLock(
+        if (!ProtectionMode.light && ScreenGuard.shouldLock(
                 rule.paused, rule.bedtimeEnabled, rule.bedtimeStart, rule.bedtimeEnd
-            )
+            ) || ScreenGuard.limitReached
         ) {
             // The device stays usable on the home screen; the lock screen only
             // appears when the child actually opens a (non-home) app.
@@ -1078,7 +1182,9 @@ class EnforcementService : Service() {
         }
 
         val open = foregroundPackage()
-        val restriction = open?.let { AppAccessPolicy.reason(it, packageName, BlockedApps.packages, monitoringState) }
+        val restriction = open?.let {
+            AppAccessPolicy.reason(it, packageName, BlockedApps.packages, monitoringState, ScreenGuard.overLimitApps)
+        }
         if (open != null && restriction != null) {
             LockOverlay.show(
                 this,
@@ -1184,19 +1290,48 @@ class EnforcementService : Service() {
         }
         val digest = payload.hashCode()
         if (digest == lastCallDigest) return
-        reportDoc(familyId, childId, "callHistory")
-            .set(
-                mapOf(
-                    "calls" to payload,
-                    "count" to payload.size,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-                SetOptions.merge()
-            )
+        publishMergedHistory(
+            reportDoc(familyId, childId, "callHistory"), "calls", payload,
+            HistoryMerge::callKey, phoneComplete = calls.size < callHistoryMax, cap = callHistoryMax,
             // Only a confirmed write counts as sent; a rejected one used to be
             // remembered as sent and never retried until the log changed.
-            .addOnSuccessListener { lastCallDigest = digest }
-            .addOnFailureListener { Diag.warn(this, "reportCallHistory", it) }
+            onSent = { lastCallDigest = digest }, where = "reportCallHistory",
+        )
+    }
+
+    /**
+     * Writes [current] merged with the copy already on the server, which stays
+     * the record: entries the child deleted on the phone are kept and flagged,
+     * while the guardian's own clears (which edit the server copy) still hold.
+     */
+    private fun publishMergedHistory(
+        doc: com.google.firebase.firestore.DocumentReference,
+        field: String,
+        current: List<Map<String, Any?>>,
+        key: (Map<String, Any?>) -> String,
+        phoneComplete: Boolean,
+        cap: Int,
+        onSent: () -> Unit,
+        where: String,
+    ) {
+        doc.get()
+            .addOnSuccessListener { snap ->
+                val merged = HistoryMerge.merge(
+                    HistoryMerge.fromFirestore(snap.get(field)), current, key, phoneComplete, cap,
+                )
+                doc.set(
+                    mapOf(
+                        field to merged,
+                        "count" to merged.size,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                    SetOptions.merge()
+                )
+                    .addOnSuccessListener { onSent() }
+                    .addOnFailureListener { Diag.warn(this, where, it) }
+            }
+            // Without the existing copy a write could drop deleted entries, so wait for the next try.
+            .addOnFailureListener { Diag.warn(this, where, it) }
     }
 
     private var lastSmsReport = 0L
@@ -1308,17 +1443,11 @@ class EnforcementService : Service() {
         }
         val digest = payload.hashCode()
         if (digest == lastSmsDigest) return
-        reportDoc(familyId, childId, "smsHistory")
-            .set(
-                mapOf(
-                    "messages" to payload,
-                    "count" to payload.size,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-                SetOptions.merge()
-            )
-            .addOnSuccessListener { lastSmsDigest = digest }
-            .addOnFailureListener { Diag.warn(this, "reportSmsHistory", it) }
+        publishMergedHistory(
+            reportDoc(familyId, childId, "smsHistory"), "messages", payload,
+            HistoryMerge::smsKey, phoneComplete = messages.size < smsHistoryMax, cap = smsHistoryMax,
+            onSent = { lastSmsDigest = digest }, where = "reportSmsHistory",
+        )
     }
 
     private var lastMessagesReport = 0L
@@ -1598,7 +1727,9 @@ class EnforcementService : Service() {
                     if (ChildStore.familyId(this) != familyId || ChildStore.childId(this) != childId) {
                         return@addSnapshotListener
                     }
-                    val (blocked, _) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    val (blocked, _, _, limits) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    familyAppLimits = limits
+                    lastLimitCheck = 0
                     explicitAppRules = explicitAppRules.withFamilySnapshot(
                         blocked, !snaps.metadata.isFromCache && !snaps.metadata.hasPendingWrites(),
                     )
@@ -1629,7 +1760,9 @@ class EnforcementService : Service() {
                     if (ChildStore.familyId(this) != familyId || ChildStore.childId(this) != childId) {
                         return@addSnapshotListener
                     }
-                    val (blocked, allowed, allowedUntil) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    val (blocked, allowed, allowedUntil, limits) = readExplicitRules(snaps) ?: return@addSnapshotListener
+                    childAppLimits = limits
+                    lastLimitCheck = 0
                     childAllowedUntil = allowedUntil
                     explicitAppRules = explicitAppRules.withChildSnapshot(
                         blocked, !snaps.metadata.isFromCache && !snaps.metadata.hasPendingWrites(),
@@ -1644,6 +1777,7 @@ class EnforcementService : Service() {
         val blocked: Set<String>,
         val allowed: Set<String>,
         val allowedUntil: Map<String, Long>,
+        val limits: Map<String, Int>,
     )
 
     // Reject malformed rules instead of treating them as an empty block list.
@@ -1651,8 +1785,10 @@ class EnforcementService : Service() {
         val blocked = HashSet<String>()
         val allowed = HashSet<String>()
         val allowedUntil = HashMap<String, Long>()
+        val limits = HashMap<String, Int>()
         val now = TrustedClock.now(this)
         for (doc in snaps.documents) {
+            (doc.get("dailyLimitMinutes") as? Number)?.toInt()?.takeIf { it > 0 }?.let { limits[doc.id] = it }
             for ((field, into) in listOf("blocked" to blocked, "allowed" to allowed)) {
                 val value = doc.get(field)
                 if (value != null && value !is Boolean) {
@@ -1674,7 +1810,7 @@ class EnforcementService : Service() {
                 }
             }
         }
-        return ExplicitRules(blocked, allowed, allowedUntil)
+        return ExplicitRules(blocked, allowed, allowedUntil, limits)
     }
 
     private fun expireChildExceptions() {
@@ -1688,7 +1824,8 @@ class EnforcementService : Service() {
     // Journal exact explicit suspensions before touching Android so retries survive restarts.
     private fun applyMergedAppRules() {
         if (!explicitAppRules.matches(ChildStore.familyId(this), ChildStore.childId(this))) return
-        val blocked = explicitAppRules.blocked
+        // Light protection never blocks an app; clearing here also lifts Device Owner suspensions.
+        val blocked = if (ProtectionMode.light) emptySet() else explicitAppRules.blocked
         BlockedApps.packages = blocked
         currentBlocked = currentBlocked + blocked
         explicitAppRules = explicitAppRules.copy(suspensionCandidates = currentBlocked)
@@ -1919,21 +2056,40 @@ class EnforcementService : Service() {
             } catch (_: Exception) {
             }
         }
-        val notification: Notification =
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                Notification.Builder(this, CHANNEL_ID)
-            else
-                @Suppress("DEPRECATION") Notification.Builder(this))
-                .setContentTitle("Maryada is Active")
-                .setContentText("Your Eternal Protector, Always by Your Side")
-                .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                .setOngoing(true)
-                .apply {
-                    @Suppress("DEPRECATION")
-                    setPriority(Notification.PRIORITY_MIN)
-                }
-                .build()
+        // Android requires a foreground notification within seconds of start;
+        // applyForegroundState() removes it while setup is incomplete.
+        startForegroundWith(buildActiveNotification())
+        foregroundShown = true
+    }
 
+    private fun buildActiveNotification(): Notification =
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, CHANNEL_ID)
+        else
+            @Suppress("DEPRECATION") Notification.Builder(this))
+            .setContentTitle("Maryada is Active")
+            .setContentText("Your Eternal Protector, Always by Your Side")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setOngoing(true)
+            .apply {
+                @Suppress("DEPRECATION")
+                setPriority(Notification.PRIORITY_MIN)
+            }
+            .build()
+
+    /** The Active notice is shown only once every permission is granted. */
+    private fun applyForegroundState() {
+        val granted = Permissions.allGranted(this)
+        if (granted == foregroundShown) return
+        if (granted) {
+            startForegroundWith(buildActiveNotification())
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        foregroundShown = granted
+    }
+
+    private fun startForegroundWith(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIF_ID, notification,
@@ -1949,6 +2105,7 @@ class EnforcementService : Service() {
         private const val LEGACY_CHANNEL_ID = "guardnest_protection"
         private const val NOTIF_ID = 1001
         private const val EVAL_INTERVAL_MS = 30_000L
+        private const val LIMIT_CHECK_MS = 60_000L
         private const val LOCKGUARD_INTERVAL_MS = 700L
         private const val LOCKGUARD_IDLE_MS = 3_000L
 

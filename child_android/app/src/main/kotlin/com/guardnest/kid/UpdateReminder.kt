@@ -303,6 +303,26 @@ object UpdateReminder {
 
     private fun prefs(ctx: Context): SharedPreferences = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /**
+     * Every published update is mandatory: true while one is pending, so the phone
+     * stays on the "Update required" screen. The site admin lifts it by turning
+     * the manifest off (which clears the pending target).
+     */
+    @Synchronized
+    fun mandatoryPending(ctx: Context): Boolean = try {
+        reconcile(ctx, prefs(ctx)) != null
+    } catch (error: Exception) {
+        Log.w(TAG, "Could not read the pending update", error)
+        false
+    }
+
+    /** Opens Maryada's own update flow (download progress, then install). */
+    fun updateIntent(ctx: Context): Intent = Intent(ctx, MainActivity::class.java).apply {
+        action = ACTION_MANUAL_UPDATE
+        putExtra(EXTRA_MANUAL_UPDATE, true)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    }
+
     private fun SharedPreferences.optionalLong(key: String): Long? = if (contains(key)) getLong(key, 0) else null
 
     private fun readTarget(prefs: SharedPreferences): Target? {

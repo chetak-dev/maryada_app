@@ -25,6 +25,7 @@ import 'allowed_domains_screen.dart';
 import 'content_keywords_screen.dart';
 import 'family_tags_screen.dart';
 import 'host_detail_screen.dart';
+import 'support_contact_screen.dart';
 import 'web_policy_screen.dart';
 
 /// The admin console: manage host (parent) accounts and their child limits, and
@@ -546,6 +547,18 @@ class _AdminToolsPage extends StatelessWidget {
                       target: AppUpdateRepository.parentDoc),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          Text('Support', style: theme.textTheme.titleMedium),
+          const SizedBox(height: AppSpacing.sm),
+          Card(
+            child: _tile(
+              context,
+              icon: Icons.support_agent_rounded,
+              title: 'Support contact',
+              subtitle: 'Name & phone shown on child devices',
+              screen: const SupportContactScreen(),
             ),
           ),
           const SizedBox(height: AppSpacing.lg),

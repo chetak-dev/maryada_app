@@ -26,7 +26,8 @@ public sealed class RuleSync
         if (rule is not null)
         {
             ScreenTime = new ScreenTimeRule(
-                DailyLimitMinutes: rule.GetInt("dailyLimitMinutes", 120),
+                // Older parent builds always stored 120; only an explicitly enabled limit counts.
+                DailyLimitMinutes: rule.GetBool("dailyLimitEnabled") ? rule.GetInt("dailyLimitMinutes", 0) : 0,
                 BedtimeEnabled: rule.GetBool("bedtimeEnabled"),
                 BedtimeStart: rule.GetInt("bedtimeStart", 21 * 60),
                 BedtimeEnd: rule.GetInt("bedtimeEnd", 7 * 60),

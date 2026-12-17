@@ -6,6 +6,7 @@ import 'screens/auth/auth_gate.dart';
 import 'services/app_version.dart';
 import 'services/removal_watch.dart';
 import 'services/safe_browsing_watch.dart';
+import 'services/urgent_alerts.dart';
 import 'theme/app_theme.dart';
 import 'theme/theme_controller.dart';
 import 'widgets/responsive.dart';
@@ -23,7 +24,8 @@ void main() async {
   if (FirebaseBootstrap.isReady) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SafeBrowsingWatch.instance.start();
-      if (android) RemovalWatch.watchForeground();
+      // Android notifies; the web app shows the same alerts as an in-app banner.
+      if (android || kIsWeb) RemovalWatch.watchForeground();
     });
   }
 }
@@ -41,6 +43,7 @@ class GuardNestApp extends StatelessWidget {
         return MaterialApp(
           title: 'Maryada',
           debugShowCheckedModeBanner: false,
+          scaffoldMessengerKey: UrgentAlerts.messengerKey,
           theme: AppTheme.light(),
           darkTheme: AppTheme.dark(),
           themeMode: mode,

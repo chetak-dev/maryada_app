@@ -179,8 +179,11 @@ class _PublishUpdateScreenState extends State<PublishUpdateScreen> {
                 Card(
                   child: SwitchListTile(
                     title: const Text('Updates enabled'),
-                    subtitle: const Text(
-                        'Turn off to pause rollouts without clearing the URL.'),
+                    subtitle: Text(_isParent || _isWindows
+                        ? 'Turn off to pause rollouts without clearing the URL.'
+                        : 'Every child update is mandatory: phones stay locked '
+                            '(calls still work) until it is installed. Turn off '
+                            'to pause the rollout and lift the lock.'),
                     value: _enabled,
                     onChanged: (v) => setState(() => _enabled = v),
                   ),

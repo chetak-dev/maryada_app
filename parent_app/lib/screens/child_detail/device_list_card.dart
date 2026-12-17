@@ -139,12 +139,6 @@ class _DeviceRow extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         _Chip(label: status, color: device.statusColor, icon: _statusIcon),
-                        if (updatePending)
-                          const _Chip(
-                            label: 'Update pending',
-                            color: AppColors.warning,
-                            icon: Icons.system_update_rounded,
-                          ),
                         if (device.versionLabel.isNotEmpty)
                           Text(device.versionLabel, style: TextStyle(color: secondary, fontSize: 11.5)),
                       ],

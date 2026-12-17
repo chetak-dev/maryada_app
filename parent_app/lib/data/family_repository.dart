@@ -304,6 +304,20 @@ class FamilyRepository {
     ).doc(childId).set({'name': name}, SetOptions(merge: true));
   }
 
+  /// Light protection (with an optional end) or back to full protection.
+  Future<void> setProtectionMode(
+    String familyId,
+    String childId, {
+    required bool light,
+    DateTime? until,
+  }) {
+    return Db.children(familyId).doc(childId).set({
+      'protectionMode': light ? 'light' : 'full',
+      'protectionModeUntil':
+          light && until != null ? Timestamp.fromDate(until) : null,
+    }, SetOptions(merge: true));
+  }
+
   /// Asks every device in the family to report right now.
   ///
   /// There is no push channel, so this stamps each profile and the devices that
@@ -439,6 +453,8 @@ class FamilyRepository {
       tagIds: (map['tagIds'] is List)
           ? List<String>.from((map['tagIds'] as List).map((e) => '$e'))
           : const [],
+      protectionMode: (map['protectionMode'] ?? 'full').toString(),
+      protectionModeUntil: (map['protectionModeUntil'] as Timestamp?)?.toDate(),
     );
   }
 

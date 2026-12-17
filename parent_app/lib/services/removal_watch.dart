@@ -4,6 +4,7 @@ import 'dart:ui';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,6 +14,8 @@ import '../firebase_options.dart';
 import '../models/app_user.dart';
 import 'relaxation_reminder.dart';
 import 'safe_browsing_watch.dart';
+import 'urgent_alerts.dart';
+import 'weekly_report_reminder.dart';
 
 /// Notifies site admins, and the parents of that child's family, when Maryada
 /// appears to have been uninstalled from a child device: its device admin was
@@ -116,9 +119,13 @@ class RemovalWatch {
       now: DateTime.now(),
     );
     if (result.alerts.isNotEmpty) {
-      await _ensurePlugin();
+      if (!kIsWeb) await _ensurePlugin();
       for (final alert in result.alerts) {
-        await _notify(alert);
+        if (kIsWeb) {
+          await UrgentAlerts.instance.showRemoval(_title, _body(alert));
+        } else {
+          await _notify(alert);
+        }
       }
     }
     await _prefs.setStringList(_seenKey, result.notified.toList());
@@ -138,6 +145,18 @@ class RemovalWatch {
     return '${local.day} ${months[local.month - 1]} ${local.year}, $h:$m $ampm';
   }
 
+  static const _title = '⚠ Maryada uninstalled';
+
+  static String _body(RemovalAlert alert) {
+    final when = _when(alert.at);
+    final device = alert.device.isEmpty
+        ? '${alert.name}’s device'
+        : '${alert.name}’s ${alert.device}';
+    return 'Maryada appears to have been uninstalled from $device. '
+        '${when.isEmpty ? 'Its protection was switched off' : 'Its protection was switched off on $when'} '
+        'and the phone has stopped reporting. Check the phone now.';
+  }
+
   static Future<void> _notify(RemovalAlert alert) async {
     const details = NotificationDetails(
       android: AndroidNotificationDetails(
@@ -151,17 +170,10 @@ class RemovalWatch {
         styleInformation: BigTextStyleInformation(''),
       ),
     );
-    final when = _when(alert.at);
-    final device = alert.device.isEmpty
-        ? '${alert.name}’s device'
-        : '${alert.name}’s ${alert.device}';
-    final body = 'Maryada appears to have been uninstalled from $device. '
-        '${when.isEmpty ? 'Its protection was switched off' : 'Its protection was switched off on $when'} '
-        'and the phone has stopped reporting. Check the phone now.';
     await _plugin.show(
       id: alert.key.hashCode & 0x7fffffff,
-      title: '⚠ Maryada uninstalled',
-      body: body,
+      title: _title,
+      body: _body(alert),
       notificationDetails: details,
     );
   }
@@ -268,6 +280,16 @@ void _callback() {
         await RelaxationReminder.check();
       } catch (_) {
         // Same: a failed reminder must not block removal alerts.
+      }
+      try {
+        await UrgentAlerts.checkInBackground();
+      } catch (_) {
+        // Same.
+      }
+      try {
+        await WeeklyReportReminder.check();
+      } catch (_) {
+        // Same.
       }
       return await RemovalWatch.check();
     } catch (_) {
