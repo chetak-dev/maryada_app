@@ -2,21 +2,34 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import '../../data/family_repository.dart';
-import '../../data/usage_repository.dart';
+import '../../data/weekly_report_repository.dart';
 import '../../models/app_usage.dart';
 import '../../models/child.dart';
 import '../../models/weekly_report.dart';
 import '../../theme/tokens.dart';
 import '../../widgets/empty_state.dart';
-import '../child_detail/child_detail_screen.dart';
+import 'child_report_sections.dart';
+import 'report_common.dart';
+import 'report_share.dart';
 
 /// The weekly report card: per child screen time against last week, top apps,
-/// blocked attempts and a 0–100 score, worst first.
+/// blocked attempts and a 0–100 score, worst first. Given a [child] it reports
+/// on that profile alone, in detail.
 class WeeklyReportScreen extends StatefulWidget {
-  const WeeklyReportScreen({super.key, required this.uid});
+  const WeeklyReportScreen({
+    super.key,
+    required this.uid,
+    this.child,
+    this.familyId,
+    this.weekOffset,
+  });
 
   final String uid;
+  final Child? child;
+  final String? familyId;
+
+  /// 0 = this week, -1 = last week; null picks by the day of the week.
+  final int? weekOffset;
 
   @override
   State<WeeklyReportScreen> createState() => _WeeklyReportScreenState();
@@ -24,51 +37,22 @@ class WeeklyReportScreen extends StatefulWidget {
 
 class _WeeklyReportScreenState extends State<WeeklyReportScreen> {
   // Sunday shows the week that is ending; other days the last full week.
-  late int _offset = DateTime.now().weekday == DateTime.sunday ? 0 : -1;
-  Future<List<({ChildWeek week, Child child, String familyId})>>? _load;
+  late int _offset = widget.weekOffset ?? (DateTime.now().weekday == DateTime.sunday ? 0 : -1);
+  late Future<List<ChildReport>> _load = _build();
+  List<ChildReport>? _loaded;
+  int? _goalOverride;
 
-  @override
-  void initState() {
-    super.initState();
-    _load = _build();
-  }
+  bool get _single => widget.child != null && widget.familyId != null;
 
   DateTime get _weekStart =>
       weekOf(DateTime.now()).start.add(Duration(days: 7 * _offset));
 
-  Future<List<({ChildWeek week, Child child, String familyId})>> _build() async {
-    final start = _weekStart;
-    final prevStart = start.subtract(const Duration(days: 7));
-    final end = start.add(const Duration(days: 7));
-    final kids = await FamilyRepository.instance.watchMyChildren(widget.uid).first;
-    // A profile silent for the whole fortnight has nothing to report.
-    final active = kids.where((k) =>
-        k.child.paired &&
-        k.familyId.isNotEmpty &&
-        k.child.devices.any((d) => d.lastSeenAt?.isAfter(prevStart) ?? false)).toList();
-    final blocksByFamily = <String, List<({String childId, String category, DateTime at})>>{};
-    for (final f in active.map((k) => k.familyId).toSet()) {
-      blocksByFamily[f] = await UsageRepository.instance.loadBlocks(f, prevStart);
-    }
-    final from = usageDate(prevStart);
-    final to = usageDate(end.subtract(const Duration(days: 1)));
-    final now = DateTime.now();
-    final out = await Future.wait(active.map((k) async {
-      final days = await UsageRepository.instance.loadRange(k.familyId, k.child.id, from, to);
-      final week = buildChildWeek(
-        childId: k.child.id,
-        name: k.child.name,
-        weekStart: start,
-        now: now,
-        days: days,
-        blocks: [
-          for (final b in blocksByFamily[k.familyId] ?? const <({String childId, String category, DateTime at})>[])
-            if (b.childId == k.child.id) (category: b.category, at: b.at),
-        ],
-      );
-      return (week: week, child: k.child, familyId: k.familyId);
-    }));
-    out.sort((a, b) => a.week.score.compareTo(b.week.score));
+  Future<List<ChildReport>> _build({bool refresh = false}) async {
+    final repo = WeeklyReportRepository.instance;
+    final out = _single
+        ? [await repo.loadChild(widget.child!, widget.familyId!, _weekStart, refresh: refresh)]
+        : await repo.loadFamily(widget.uid, _weekStart, refresh: refresh);
+    _loaded = out;
     return out;
   }
 
@@ -76,29 +60,43 @@ class _WeeklyReportScreenState extends State<WeeklyReportScreen> {
     if (o == _offset) return;
     setState(() {
       _offset = o;
+      _loaded = null;
       _load = _build();
     });
-  }
-
-  static const _months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-  String _range(DateTime start) {
-    final end = start.add(const Duration(days: 6));
-    return start.month == end.month
-        ? '${start.day}\u2013${end.day} ${_months[end.month - 1]}'
-        : '${start.day} ${_months[start.month - 1]} \u2013 ${end.day} ${_months[end.month - 1]}';
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Weekly report')),
+      appBar: AppBar(
+        title: Text(
+          _single ? '${widget.child!.name} \u00b7 weekly report' : 'Weekly report',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'Share report',
+            icon: const Icon(Icons.ios_share_rounded),
+            onPressed: () async {
+              final rows = _loaded ?? await _load;
+              if (rows.isEmpty || !context.mounted) return;
+              final text = _single
+                  ? childReportText(rows.first,
+                      await WeeklyReportRepository.instance.loadExtras(rows.first),
+                      goalMinutes: _goalOverride)
+                  : familyReportText(weekRange(_weekStart), rows);
+              if (context.mounted) showShareSheet(context, text);
+            },
+          ),
+        ],
+      ),
       body: RefreshIndicator(
         onRefresh: () async {
-          setState(() => _load = _build());
+          setState(() => _load = _build(refresh: true));
           await _load;
         },
-        child: FutureBuilder<List<({ChildWeek week, Child child, String familyId})>>(
+        child: FutureBuilder<List<ChildReport>>(
           future: _load,
           builder: (context, snap) {
             final header = <Widget>[
@@ -144,16 +142,39 @@ class _WeeklyReportScreenState extends State<WeeklyReportScreen> {
                     message: 'No linked device reported this week.',
                   )
                 else ...[
-                  _Summary(range: _range(_weekStart), weeks: [for (final r in rows) r.week]),
-                  const SizedBox(height: AppSpacing.lg),
+                  if (!_single) ...[
+                    _Summary(range: weekRange(_weekStart), weeks: [for (final r in rows) r.week]),
+                    const SizedBox(height: AppSpacing.lg),
+                  ],
                   for (final r in rows) ...[
                     _ChildCard(
-                      week: r.week,
-                      onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                        builder: (_) => ChildDetailScreen(child: r.child, familyId: r.familyId),
-                      )),
+                      report: r,
+                      goalMinutes: _single ? _goalOverride : null,
+                      onTap: _single
+                          ? null
+                          : () => Navigator.of(context).push(MaterialPageRoute(
+                                builder: (_) => WeeklyReportScreen(
+                                  uid: widget.uid,
+                                  child: r.child,
+                                  familyId: r.familyId,
+                                  weekOffset: _offset,
+                                ),
+                              )),
                     ),
                     const SizedBox(height: AppSpacing.sm),
+                  ],
+                  if (_single) ...[
+                    Text(
+                      'Week of ${weekRange(_weekStart)}. Tap the score, a day or any tag for details.',
+                      style: TextStyle(fontSize: 12, color: AppColors.textSecondaryOf(context)),
+                    ),
+                    const SizedBox(height: AppSpacing.md),
+                    ChildReportSections(
+                      key: ValueKey(rows.first),
+                      report: rows.first,
+                      goalMinutes: _goalOverride ?? rows.first.child.dailyGoalMinutes,
+                      onGoalChanged: (m) => setState(() => _goalOverride = m),
+                    ),
                   ],
                   const SizedBox(height: AppSpacing.sm),
                   Text(
@@ -170,13 +191,6 @@ class _WeeklyReportScreenState extends State<WeeklyReportScreen> {
     );
   }
 }
-
-Color _scoreColor(int score) => switch (score) {
-      >= 85 => AppColors.success,
-      >= 70 => AppColors.info,
-      >= 50 => AppColors.warning,
-      _ => AppColors.danger,
-    };
 
 class _Summary extends StatelessWidget {
   const _Summary({required this.range, required this.weeks});
@@ -227,16 +241,21 @@ class _Summary extends StatelessWidget {
 }
 
 class _ChildCard extends StatelessWidget {
-  const _ChildCard({required this.week, required this.onTap});
-  final ChildWeek week;
-  final VoidCallback onTap;
+  const _ChildCard({required this.report, required this.onTap, this.goalMinutes});
+  final ChildReport report;
+  final VoidCallback? onTap;
+  final int? goalMinutes;
 
   @override
   Widget build(BuildContext context) {
-    final color = _scoreColor(week.score);
+    final week = report.week;
+    final goal = goalMinutes ?? report.child.dailyGoalMinutes;
+    final color = scoreColor(week.score);
     final trend = week.trend;
     final peak = week.perDay.fold<int>(1, math.max);
     final muted = AppColors.textSecondaryOf(context);
+    final urgent = [for (final b in report.blocks) if (isUrgentBlock(b.category)) b];
+    final other = [for (final b in report.blocks) if (!isUrgentBlock(b.category)) b];
     return Card(
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
@@ -252,14 +271,18 @@ class _ChildCard extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  SizedBox(
-                    width: 52,
-                    height: 52,
-                    child: CustomPaint(
-                      painter: _RingPainter(week.score / 100, color, AppColors.borderOf(context)),
-                      child: Center(
-                        child: Text('${week.score}',
-                            style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: color)),
+                  InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () => showScoreSheet(context, report),
+                    child: SizedBox(
+                      width: 52,
+                      height: 52,
+                      child: CustomPaint(
+                        painter: _RingPainter(week.score / 100, color, AppColors.borderOf(context)),
+                        child: Center(
+                          child: Text('${week.score}',
+                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16, color: color)),
+                        ),
                       ),
                     ),
                   ),
@@ -306,25 +329,25 @@ class _ChildCard extends StatelessWidget {
                   children: [
                     for (final (i, s) in week.perDay.indexed)
                       Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 3),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.end,
-                            children: [
-                              Container(
-                                height: 4 + 32 * (s / peak),
-                                decoration: BoxDecoration(
-                                  color: s > 3 * 3600
-                                      ? AppColors.danger
-                                      : s > 2 * 3600
-                                          ? AppColors.warning
-                                          : AppColors.primary.withValues(alpha: s == 0 ? 0.15 : 0.85),
-                                  borderRadius: BorderRadius.circular(3),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(4),
+                          onTap: () => showDaySheet(context, report, i),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                Container(
+                                  height: 4 + 32 * (s / peak),
+                                  decoration: BoxDecoration(
+                                    color: dayColor(s),
+                                    borderRadius: BorderRadius.circular(3),
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text('MTWTFSS'[i], style: TextStyle(fontSize: 10, color: muted)),
-                            ],
+                                const SizedBox(height: 4),
+                                Text('MTWTFSS'[i], style: TextStyle(fontSize: 10, color: muted)),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -336,15 +359,27 @@ class _ChildCard extends StatelessWidget {
                 spacing: 6,
                 runSpacing: 6,
                 children: [
-                  _Pill(Icons.schedule_rounded, '${formatUsage(week.dailyAverageSeconds)} a day', AppColors.primary),
+                  ReportPill(Icons.schedule_rounded, '${formatUsage(week.dailyAverageSeconds)} a day', AppColors.primary,
+                      onTap: () => showDaysSheet(context, report)),
+                  if (goal > 0)
+                    ReportPill(
+                        Icons.flag_rounded,
+                        'Goal met ${goalDaysMet(week.perDay, week.daysElapsed, goal)}'
+                            '/${week.daysElapsed} days',
+                        AppColors.success,
+                        onTap: () => showDaysSheet(context, report)),
                   if (week.lateNightSeconds >= 600)
-                    _Pill(Icons.bedtime_rounded, '${formatUsage(week.lateNightSeconds)} late night', AppColors.warning),
+                    ReportPill(Icons.bedtime_rounded, '${formatUsage(week.lateNightSeconds)} late night', AppColors.warning,
+                        onTap: () => showLateNightSheet(context, report)),
                   if (week.urgentBlocks > 0)
-                    _Pill(Icons.gpp_bad_rounded, '${week.urgentBlocks} unsafe sites', AppColors.danger),
+                    ReportPill(Icons.gpp_bad_rounded, '${week.urgentBlocks} unsafe sites', AppColors.danger,
+                        onTap: () => showBlockedSheet(context, 'Unsafe sites blocked', urgent)),
                   if (week.otherBlocks > 0)
-                    _Pill(Icons.public_off_rounded, '${week.otherBlocks} other blocks', AppColors.info),
+                    ReportPill(Icons.public_off_rounded, '${week.otherBlocks} other blocks', AppColors.info,
+                        onTap: () => showBlockedSheet(context, 'Other sites blocked', other)),
                   for (final a in week.topApps)
-                    _Pill(Icons.apps_rounded, '${a.name} \u00b7 ${formatUsage(a.seconds)}', const Color(0xFF7C3AED)),
+                    ReportPill(Icons.apps_rounded, '${a.name} \u00b7 ${formatUsage(a.seconds)}', const Color(0xFF7C3AED),
+                        onTap: () => showAppSheet(context, report, a)),
                 ],
               ),
             ],
@@ -353,36 +388,6 @@ class _ChildCard extends StatelessWidget {
       ),
     );
   }
-}
-
-class _Pill extends StatelessWidget {
-  const _Pill(this.icon, this.label, this.color);
-  final IconData icon;
-  final String label;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.10),
-          borderRadius: BorderRadius.circular(AppRadius.pill),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 13, color: color),
-            const SizedBox(width: 4),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 180),
-              child: Text(label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: color)),
-            ),
-          ],
-        ),
-      );
 }
 
 class _RingPainter extends CustomPainter {

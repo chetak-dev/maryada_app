@@ -85,27 +85,40 @@ class ChatHistoryRepository {
         // belong to whichever device existed then.
         final uid = (d.data()['deviceUid'] ?? '').toString();
         return uid.isEmpty || uid == deviceId;
-      }).map((d) {
-        final m = d.data();
-        return ChatSummary(
-          senderKey: d.id,
-          sender: (m['sender'] ?? '').toString(),
-          app: (m['app'] ?? '').toString(),
-          number: (m['number'] ?? '').toString(),
-          lastText: (m['lastText'] ?? '').toString(),
-          lastOutgoing: m['lastOutgoing'] == true,
-          lastTime: (m['lastTime'] ?? '').toString(),
-          at: (m['at'] is num)
-              ? DateTime.fromMillisecondsSinceEpoch((m['at'] as num).toInt())
-              : null,
-        );
-      }).toList();
+      }).map(_summary).toList();
       // Most recently active conversation first, the way the messenger's own
       // chat list orders itself.
       chats.sort((a, b) => (b.at?.millisecondsSinceEpoch ?? 0)
           .compareTo(a.at?.millisecondsSinceEpoch ?? 0));
       return chats;
     });
+  }
+
+  /// Conversations with a message in [from, to), most recent first.
+  Future<List<ChatSummary>> loadActive(
+      String familyId, String childId, DateTime from, DateTime to) async {
+    final snap = await _threads(familyId, childId)
+        .where('at', isGreaterThanOrEqualTo: from.millisecondsSinceEpoch)
+        .where('at', isLessThan: to.millisecondsSinceEpoch)
+        .orderBy('at', descending: true)
+        .get();
+    return snap.docs.map(_summary).toList();
+  }
+
+  static ChatSummary _summary(QueryDocumentSnapshot<Map<String, dynamic>> d) {
+    final m = d.data();
+    return ChatSummary(
+      senderKey: d.id,
+      sender: (m['sender'] ?? '').toString(),
+      app: (m['app'] ?? '').toString(),
+      number: (m['number'] ?? '').toString(),
+      lastText: (m['lastText'] ?? '').toString(),
+      lastOutgoing: m['lastOutgoing'] == true,
+      lastTime: (m['lastTime'] ?? '').toString(),
+      at: (m['at'] is num)
+          ? DateTime.fromMillisecondsSinceEpoch((m['at'] as num).toInt())
+          : null,
+    );
   }
 
   /// Streams the most recent [pageSize] messages of one conversation (live).

@@ -304,6 +304,13 @@ class FamilyRepository {
     ).doc(childId).set({'name': name}, SetOptions(merge: true));
   }
 
+  /// The weekly report's daily screen-time goal; 0 clears it.
+  Future<void> setDailyGoal(String familyId, String childId, int minutes) {
+    return Db.children(familyId)
+        .doc(childId)
+        .set({'dailyGoalMinutes': minutes}, SetOptions(merge: true));
+  }
+
   /// Light protection (with an optional end) or back to full protection.
   Future<void> setProtectionMode(
     String familyId,
@@ -455,6 +462,7 @@ class FamilyRepository {
           : const [],
       protectionMode: (map['protectionMode'] ?? 'full').toString(),
       protectionModeUntil: (map['protectionModeUntil'] as Timestamp?)?.toDate(),
+      dailyGoalMinutes: (map['dailyGoalMinutes'] as num?)?.toInt() ?? 0,
     );
   }
 

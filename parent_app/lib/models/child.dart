@@ -89,6 +89,9 @@ class Child {
   /// When a timed Light protection ends; null = until turned off.
   final DateTime? protectionModeUntil;
 
+  /// The parent's daily screen-time goal for the weekly report; 0 = none.
+  final int dailyGoalMinutes;
+
   const Child({
     required this.id,
     required this.name,
@@ -113,6 +116,7 @@ class Child {
     this.tagIds = const [],
     this.protectionMode = 'full',
     this.protectionModeUntil,
+    this.dailyGoalMinutes = 0,
   });
 
   /// Light protection requested and not yet expired.

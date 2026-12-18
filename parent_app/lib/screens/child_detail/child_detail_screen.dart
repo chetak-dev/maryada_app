@@ -380,7 +380,9 @@ class _ChildDetailScreenState extends State<ChildDetailScreen> {
                           final uid = AuthService.instance.currentUser?.uid;
                           if (uid == null) return;
                           Navigator.of(context).push(
-                            MaterialPageRoute(builder: (_) => WeeklyReportScreen(uid: uid)),
+                            MaterialPageRoute(
+                              builder: (_) => WeeklyReportScreen(uid: uid, child: child, familyId: familyId),
+                            ),
                           );
                         },
                         icon: const Icon(Icons.assessment_rounded, size: 18, color: Color(0xFFEA580C)),

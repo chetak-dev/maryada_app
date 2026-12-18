@@ -106,7 +106,7 @@ String _short(Duration d) {
 
 /// The tags shown against a block. Anything else — the parent's own list, or a
 /// device on an older build — is "Others".
-const _reasonLabels = <String, String>{
+const blockReasonLabels = <String, String>{
   'adult': 'Porn',
   'gambling': 'Gambling',
   'drugs': 'Drugs',
@@ -229,7 +229,7 @@ class _WebActivityViewState extends State<_WebActivityView> {
               title: b.domain,
               subtitle: b.count == 1 ? 'Blocked' : 'Blocked ${b.count} times',
               at: b.at,
-              tag: _reasonLabels[b.reason] ?? 'Others',
+              tag: blockReasonLabels[b.reason] ?? 'Others',
             ),
         ]..sort(
           (a, b) => (b.at?.millisecondsSinceEpoch ?? 0).compareTo(

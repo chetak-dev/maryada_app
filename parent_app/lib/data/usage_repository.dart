@@ -1,5 +1,3 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
-
 import '../models/app_usage.dart';
 import 'db.dart';
 
@@ -25,26 +23,5 @@ class UsageRepository {
         .where('date', isLessThanOrEqualTo: to)
         .get();
     return [for (final d in s.docs) ?UsageDay.fromMap(d.data())];
-  }
-
-  /// Blocked-site alerts since [from], newest first, for the weekly report.
-  Future<List<({String childId, String category, DateTime at})>> loadBlocks(
-      String familyId, DateTime from) async {
-    final s = await Db.families
-        .doc(familyId)
-        .collection('alerts')
-        .where('at', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
-        .orderBy('at', descending: true)
-        .limit(2000)
-        .get();
-    return [
-      for (final d in s.docs)
-        if (d.data()['type'] == 'blockedWebsite' && d.data()['at'] is Timestamp)
-          (
-            childId: '${d.data()['childId'] ?? ''}',
-            category: '${d.data()['category'] ?? ''}'.toLowerCase(),
-            at: (d.data()['at'] as Timestamp).toDate(),
-          ),
-    ];
   }
 }
